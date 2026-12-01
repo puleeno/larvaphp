@@ -41,3 +41,5 @@ end
 _G.shorten = M
 require("routes")
 require("dashboard")
+
+larva.panel.menu("Shorten Links", "/dashboard")

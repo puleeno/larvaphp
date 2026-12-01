@@ -638,6 +638,9 @@ pub fn panel_html() -> String {
             <button @click="navigate('workers')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'workers' }">
                 <i class="fa fa-cogs"></i> <span>PHP Workers</span>
             </button>
+            <button @click="navigate('shorten')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'shorten' }">
+                <i class="fa fa-link"></i> <span>Shorten Links</span>
+            </button>
             <button @click="navigate('files')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'files' }">
                 <i class="fa fa-folder"></i> <span>File Manager</span>
             </button>
@@ -1010,6 +1013,22 @@ pub fn panel_html() -> String {
                             </tbody>
                         </table>
                     </div>
+                </div>
+            </div>
+
+            <!-- Shorten Links -->
+            <div x-cloak x-show="currentPage === 'shorten'">
+                <div class="card">
+                    <div class="card-header"><h3 class="card-title">Shortened URLs</h3></div>
+                    <table class="data-table">
+                        <thead><tr><th>Code</th><th>URL</th><th>Clicks</th></tr></thead>
+                        <tbody>
+                            <template x-for="l in shortenLinks" :key="l.code">
+                                <tr><td x-text="l.code"></td><td x-text="l.url"></td><td x-text="l.clicks"></td></tr>
+                            </template>
+                            <tr x-show="shortenLinks.length===0"><td colspan="3" class="text-center text-slate-400">No links</td></tr>
+                        </tbody>
+                    </table>
                 </div>
             </div>
 
@@ -1423,6 +1442,7 @@ pub fn panel_html() -> String {
             websites: { title: 'Websites', subtitle: 'Manage your PHP applications and virtual hosts' },
             ssl: { title: 'SSL / TLS Certificates', subtitle: 'Manage Let\'s Encrypt certificates via ACME' },
             workers: { title: 'PHP Workers', subtitle: 'Monitor and control embedded PHP worker processes' },
+    shorten: { title: 'Shorten Links', subtitle: 'Manage shortened URLs' },
             files: { title: 'File Manager', subtitle: 'Browse and inspect files on the server' },
             installer: { title: 'Installer', subtitle: 'Install third-party services and tools via OS package manager' },
             permissions: { title: 'Permissions', subtitle: 'Manage user roles and access control' },
@@ -1481,6 +1501,7 @@ pub fn panel_html() -> String {
                 websites: [],
                 sslCerts: [],
                 workers: [],
+                shortenLinks: [],
                 files: [],
                 users: [],
                 listeners: [],
@@ -1537,6 +1558,7 @@ pub fn panel_html() -> String {
                     if (page === 'websites') this.fetchWebsites();
                     else if (page === 'ssl') this.fetchSsl();
                     else if (page === 'workers') this.fetchWorkers();
+                    else if (page === 'shorten') this.fetchShorten();
                     else if (page === 'files') { if (this.websites.length === 0) this.fetchWebsites(); this.listFiles(); }
                     else if (page === 'installer') this.loadInstaller();
                     else if (page === 'mysql') this.loadMysqlAccounts();
@@ -1651,6 +1673,12 @@ pub fn panel_html() -> String {
                     try {
                         const res = await this.api('/workers');
                         this.workers = res.data || [];
+                    } catch (e) { console.warn(e); }
+                },
+                async fetchShorten() {
+                    try {
+                        const res = await this.api('/shorten-links');
+                        this.shortenLinks = res.data || [];
                     } catch (e) { console.warn(e); }
                 },
 

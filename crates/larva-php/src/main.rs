@@ -761,11 +761,22 @@ fn main() -> ExitCode {
 
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let wp = std::sync::Arc::new(WorkerProviderImpl);
-                        rt.block_on(larva_php::panel::start_with_reloader_workers_db(
+                        struct MenuProviderImpl;
+                        impl larva_php::panel::ModuleMenuProvider for MenuProviderImpl {
+                            fn menus(&self) -> Vec<(String,String)> {
+                                #[cfg(feature = "lua")]
+                                { larva_php::modules::lua::menus() }
+                                #[cfg(not(feature = "lua"))]
+                                { vec![] }
+                            }
+                        }
+                        let mp = std::sync::Arc::new(MenuProviderImpl);
+                        rt.block_on(larva_php::panel::start_with_all(
                             &panel_addr,
                             Some(reloader),
                             Some(wp),
                             db_provider_early,
+                            Some(mp),
                         ))
                     }));
 

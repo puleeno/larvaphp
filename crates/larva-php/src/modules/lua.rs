@@ -40,6 +40,16 @@ static DB_PROVIDER: once_cell::sync::Lazy<Mutex<Option<std::sync::Arc<dyn larva_
     once_cell::sync::Lazy::new(|| Mutex::new(None));
 
 #[cfg(feature = "lua")]
+static MENUS: once_cell::sync::Lazy<Mutex<Vec<(String,String)>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(Vec::new()));
+
+#[cfg(feature = "lua")]
+pub fn menus() -> Vec<(String,String)> { MENUS.lock().unwrap().clone() }
+
+#[cfg(feature = "lua")]
+pub fn register_menu(label: String, path: String) { MENUS.lock().unwrap().push((label,path)); }
+
+#[cfg(feature = "lua")]
 pub fn set_db_provider(p: std::sync::Arc<dyn larva_php_panel::DbProvider>) {
     *DB_PROVIDER.lock().unwrap() = Some(p);
 }
@@ -128,6 +138,14 @@ pub fn load_lua_module(path: &str) -> Result<(), String> {
     db.set("query", q).map_err(|e| e.to_string())?;
     db.set("execute", ex).map_err(|e| e.to_string())?;
     larva.set("db", db).map_err(|e| e.to_string())?;
+
+    let pm = lua.create_function(|_, (label, path): (String, String)| {
+        register_menu(label, path);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    let panel = lua.create_table().map_err(|e| e.to_string())?;
+    panel.set("menu", pm).map_err(|e| e.to_string())?;
+    larva.set("panel", panel).map_err(|e| e.to_string())?;
 
     lua.globals().set("larva", larva).map_err(|e| e.to_string())?;
     // Support loading a directory of .lua files

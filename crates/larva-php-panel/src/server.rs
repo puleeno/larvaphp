@@ -29,6 +29,8 @@ pub struct PanelState {
     pub worker_provider: Option<std::sync::Arc<dyn crate::WorkerProvider>>,
     /// Optional database provider for modules.
     pub db_provider: Option<std::sync::Arc<dyn crate::DbProvider>>,
+    /// Optional module menu provider.
+    pub menu_provider: Option<std::sync::Arc<dyn crate::ModuleMenuProvider>>,
 }
 
 /// Query params for file listing.
@@ -39,8 +41,8 @@ pub struct FileQuery {
 }
 
 impl PanelState {
-    pub fn new(db: PanelDb, reloader: Option<std::sync::Arc<dyn crate::VHostReloader>>, worker_provider: Option<std::sync::Arc<dyn crate::WorkerProvider>>, db_provider: Option<std::sync::Arc<dyn crate::DbProvider>>) -> Self {
-        Self { db, reloader, worker_provider, db_provider }
+    pub fn new(db: PanelDb, reloader: Option<std::sync::Arc<dyn crate::VHostReloader>>, worker_provider: Option<std::sync::Arc<dyn crate::WorkerProvider>>, db_provider: Option<std::sync::Arc<dyn crate::DbProvider>>, menu_provider: Option<std::sync::Arc<dyn crate::ModuleMenuProvider>>) -> Self {
+        Self { db, reloader, worker_provider, db_provider, menu_provider }
     }
 
     /// Rebuild the live vhost routing table from the current website list.
@@ -117,6 +119,9 @@ impl PanelState {
             .route("/api/settings", get(list_settings).put(update_setting))
             .route("/api/listeners", get(list_listeners).post(create_listener))
             .route("/api/listeners/{id}", delete(delete_listener))
+            .route("/api/modules/menus", get(list_module_menus))
+            .route("/api/shorten-links", get(list_shorten_links).post(create_shorten_link))
+            .route("/api/shorten-links/{code}", delete(delete_shorten_link))
             .route("/api/server/reload", post(reload_server))            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
@@ -853,4 +858,59 @@ async fn auth_middleware(
 
 async fn spa_fallback() -> Html<String> {
     Html(crate::html::panel_html())
+}
+
+async fn list_module_menus(State(state): State<PanelState>) -> Json<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    if let Some(mp) = &state.menu_provider {
+        for (label, path) in mp.menus() {
+            out.push(serde_json::json!({"label": label, "path": path}));
+        }
+    }
+    Json(out)
+}
+
+
+
+async fn create_shorten_link(State(state): State<PanelState>, Json(body): Json<serde_json::Value>) -> StatusCode {
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if url.is_empty() { return StatusCode::BAD_REQUEST; }
+    let conn = state.db.inner.lock().unwrap();
+    let _ = conn.execute_batch("CREATE TABLE IF NOT EXISTS shorten_links (code TEXT PRIMARY KEY, url TEXT NOT NULL, clicks INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))") ;
+    // generate code
+    let chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut code = String::new();
+    for _ in 0..8 {
+        let i = (rand::random::<usize>()) % 62;
+        code.push(chars.chars().nth(i).unwrap());
+    }
+    let _ = conn.execute("INSERT INTO shorten_links (code, url) VALUES (?1, ?2)", rusqlite::params![code, url]);
+    StatusCode::CREATED
+}
+
+async fn list_shorten_links(State(state): State<PanelState>) -> Json<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    let conn = state.db.inner.lock().unwrap();
+    let mut stmt = match conn.prepare("SELECT code, url, clicks, created_at FROM shorten_links ORDER BY created_at DESC") {
+        Ok(s) => s,
+        Err(_) => return Json(out),
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok(serde_json::json!({
+            "code": r.get::<_, String>(0).unwrap_or_default(),
+            "url": r.get::<_, String>(1).unwrap_or_default(),
+            "clicks": r.get::<_, i64>(2).unwrap_or(0),
+            "created_at": r.get::<_, String>(3).unwrap_or_default(),
+        }))
+    });
+    if let Ok(rows) = rows {
+        for row in rows.flatten() { out.push(row); }
+    }
+    Json(out)
+}
+
+async fn delete_shorten_link(State(state): State<PanelState>, Path(code): Path<String>) -> StatusCode {
+    let conn = state.db.inner.lock().unwrap();
+    let _ = conn.execute("DELETE FROM shorten_links WHERE code = ?1", rusqlite::params![code]);
+    StatusCode::NO_CONTENT
 }

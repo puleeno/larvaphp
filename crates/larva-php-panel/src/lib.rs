@@ -28,6 +28,11 @@ pub trait WorkerProvider: Send + Sync {
     fn list_workers(&self) -> Vec<api::WorkerStatus>;
 }
 
+/// Provides module menu items to the panel.
+pub trait ModuleMenuProvider: Send + Sync {
+    fn menus(&self) -> Vec<(String, String)>;
+}
+
 /// Provides database access to modules.
 pub trait DbProvider: Send + Sync {
     fn query(&self, sql: &str) -> Result<Vec<std::collections::BTreeMap<String,String>>, String>;
@@ -96,9 +101,19 @@ pub async fn start_with_reloader_workers_db(
     worker_provider: Option<Arc<dyn WorkerProvider>>,
     db_provider: Option<Arc<dyn DbProvider>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    start_with_all(addr, reloader, worker_provider, db_provider, None).await
+}
+
+pub async fn start_with_all(
+    addr: &str,
+    reloader: Option<Arc<dyn VHostReloader>>,
+    worker_provider: Option<Arc<dyn WorkerProvider>>,
+    db_provider: Option<Arc<dyn DbProvider>>,
+    menu_provider: Option<Arc<dyn ModuleMenuProvider>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let socket_addr = addr.parse()?;
     let db = PanelDb::open(&std::path::PathBuf::from("larva-panel.db"))?;
-    let state = PanelState::new(db, reloader, worker_provider, db_provider);
+    let state = PanelState::new(db, reloader, worker_provider, db_provider, menu_provider);
     state.run(socket_addr).await?;
     Ok(())
 }
