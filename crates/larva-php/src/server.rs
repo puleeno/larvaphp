@@ -1126,44 +1126,6 @@ impl Server {
             );
         }
 
-// Serve robots.txt directly (bypass PHP/front-controller fallback).
-        // This must happen BEFORE resolve_script_path (which would append .php).
-        let uri_path = uri.split('?').next().unwrap_or("");
-        if uri_path == "/robots.txt" || uri_path.ends_with("/robots.txt") {
-            let robots_path = PathBuf::from(&root).join("robots.txt");
-            if robots_path.exists() {
-                if let Ok(content) = std::fs::read(&robots_path) {
-                    return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", "text/plain; charset=UTF-8")
-                            .header("content-length", content.len().to_string())
-                            .header("server", "LarvaPHP")
-                            .body(Full::new(body_for_head(
-                                req.method().as_str(),
-                                Bytes::from(content),
-                            )))
-                            .unwrap(),
-                    );
-                }
-            }
-            // No robots.txt on disk — serve a permissive default
-            // so WordPress doesn't try to generate one.
-            let default = b"User-agent: *\nAllow: /\n";
-            return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/plain; charset=UTF-8")
-                    .header("content-length", default.len().to_string())
-                    .header("server", "LarvaPHP")
-                    .body(Full::new(body_for_head(
-                        req.method().as_str(),
-                        Bytes::from(default.to_vec()),
-                    )))
-                    .unwrap(),
-            );
-        }
-
         let script_path = if let Some(ws) = worker_script {
             Some(ws)
         } else {
@@ -1666,23 +1628,23 @@ fn execute_php_cgi(
     } else {
         format!("{}:{}", ctx.server_name, ctx.server_port)
     };
-params.push(("HTTP_HOST".into(), http_host.clone()));
+    params.push(("HTTP_HOST".into(), http_host.clone()));
 
-    // Forward the Cookie header as HTTP_COOKIE so PHP ($_COOKIE) and
-    // WordPress (which checks $_COOKIE[TEST_COOKIE]) see the session cookie.
-    if let Some(cookie) = ctx
-        .env
-        .iter()
-        .find_map(|(k, v)| {
-            let ks = std::str::from_utf8(k).ok()?;
-            if ks.eq_ignore_ascii_case("Cookie") {
-                std::str::from_utf8(v).ok().map(|s| s.to_string())
-            } else {
-                None
-            }
-        })
-    {
-        params.push(("HTTP_COOKIE".into(), cookie));
+    // Forward all request headers as CGI env vars (HTTP_*), so PHP ($_SERVER)
+    // sees them. CONTENT_TYPE/CONTENT_LENGTH are CGI specials (no HTTP_ prefix).
+    for (k, v) in ctx.env.iter() {
+        let Ok(ks) = std::str::from_utf8(k) else { continue };
+        let Ok(vs) = std::str::from_utf8(v) else { continue };
+        let upper = ks.to_ascii_uppercase().replace('-', "_");
+        let cgi_name = match upper.as_str() {
+            "CONTENT_TYPE" | "CONTENT_LENGTH" => upper,
+            "COOKIE" => "HTTP_COOKIE".to_string(),
+            _ => format!("HTTP_{}", upper),
+        };
+        if params.iter().any(|(n, _)| n.eq_ignore_ascii_case(&cgi_name)) {
+            continue;
+        }
+        params.push((cgi_name, vs.to_string()));
     }
 
     // Fastest path: 2-layer runtime worker pool (master → shm → worker → PHP).
@@ -1903,6 +1865,7 @@ fn parse_cgi_output(output: &str) -> (StatusCode, Vec<(String, String)>, Vec<u8>
     let mut headers = Vec::new();
     let mut body_start = 0;
     let mut status_code = StatusCode::OK;
+    let mut status_explicit = false;
     let mut early_hints: Vec<(String, String)> = Vec::new();
 
     // Find the blank line separating headers from body
@@ -1926,8 +1889,10 @@ fn parse_cgi_output(output: &str) -> (StatusCode, Vec<(String, String)>, Vec<u8>
                                 // Main response starts after Early Hints
                                 is_early_hints = false;
                                 status_code = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                                status_explicit = true;
                             } else {
                                 status_code = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                                status_explicit = true;
                             }
                         }
                     }
@@ -1957,8 +1922,10 @@ fn parse_cgi_output(output: &str) -> (StatusCode, Vec<(String, String)>, Vec<u8>
                             } else if is_early_hints && code >= 200 {
                                 is_early_hints = false;
                                 status_code = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                                status_explicit = true;
                             } else {
                                 status_code = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                                status_explicit = true;
                             }
                         }
                     }
@@ -1979,6 +1946,15 @@ fn parse_cgi_output(output: &str) -> (StatusCode, Vec<(String, String)>, Vec<u8>
             // Add as a Link header to the main response for preload hints
             headers.push((name.clone(), value.clone()));
         }
+    }
+
+    // CGI/1.1: a Location header with no explicit Status defaults to 302.
+    // WordPress and many PHP apps rely on this (wp_redirect sends Location).
+    if !status_explicit
+        && status_code == StatusCode::OK
+        && headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("location"))
+    {
+        status_code = StatusCode::FOUND;
     }
 
     let body_bytes = output[body_start..].as_bytes().to_vec();
@@ -2361,8 +2337,13 @@ fn error_page_parts(
     (headers, body_vec_for_head(method, body))
 }
 
-/// Replace a 4xx/5xx body with the shared error page, leaving other statuses
+/// Replace a 5xx body with the shared error page, leaving other statuses
 /// untouched. Useful at response boundaries that already produced headers.
+///
+/// 4xx responses are preserved as-is: they are application/client-level errors
+/// (validation failures, auth, not found, etc.) and the app body often carries
+/// details the user needs. LarvaPHP-generated 4xx responses use
+/// `error_page_response`/`error_page_parts` directly.
 fn maybe_error_page_parts(
     status: StatusCode,
     method: &str,
@@ -2374,7 +2355,7 @@ fn maybe_error_page_parts(
     if app_handles_error(&headers) {
         return (strip_app_error_header(headers), body);
     }
-    if is_error_status(status) {
+    if status.is_server_error() {
         error_page_parts(status, method, headers)
     } else {
         (strip_app_error_header(headers), body)
@@ -3731,11 +3712,24 @@ mod tests {
     }
 
     #[test]
-    fn php_error_status_body_is_replaced_but_success_is_untouched() {
+    fn php_error_status_body_preserves_4xx_but_replaces_5xx() {
         let old_headers = vec![("content-type".to_string(), "text/plain".to_string())];
 
+        // 4xx: preserve app/client error body (may contain validation details).
         let (headers, body) = maybe_error_page_parts(
             StatusCode::NOT_FOUND,
+            "GET",
+            old_headers.clone(),
+            b"plain php body".to_vec(),
+        );
+        assert_eq!(body, b"plain php body");
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "content-type" && value == "text/plain"));
+
+        // 5xx: replace with LarvaPHP error page to avoid leaking internals.
+        let (headers, body) = maybe_error_page_parts(
+            StatusCode::INTERNAL_SERVER_ERROR,
             "GET",
             old_headers.clone(),
             b"plain php body".to_vec(),
@@ -3745,6 +3739,7 @@ mod tests {
             .iter()
             .any(|(name, value)| name == "content-type" && value == "text/plain"));
 
+        // 2xx: untouched.
         let (headers, body) = maybe_error_page_parts(
             StatusCode::OK,
             "GET",
@@ -3806,7 +3801,7 @@ mod tests {
         let ignored = vec![(APP_ERROR_HEADER.to_string(), "server".to_string())];
         assert!(!app_handles_error(&ignored));
         let (headers, body) = maybe_error_page_parts(
-            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
             "GET",
             ignored,
             b"plain".to_vec(),
