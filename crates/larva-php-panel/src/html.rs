@@ -1018,6 +1018,13 @@ pub fn panel_html() -> String {
 
             <!-- Shorten Links -->
             <div x-cloak x-show="currentPage === 'shorten'">
+                <div class="card" style="margin-bottom:16px">
+                    <div class="card-header"><h3 class="card-title">Create Short Link</h3></div>
+                    <div style="padding:12px;display:flex;gap:8px">
+                        <input x-model="shortenUrl" placeholder="https://example.com/long-url" class="form-input" style="flex:1">
+                        <button @click="createShorten()" class="btn-primary">Shorten</button>
+                    </div>
+                </div>
                 <div class="card">
                     <div class="card-header"><h3 class="card-title">Shortened URLs</h3></div>
                     <table class="data-table">
@@ -1502,6 +1509,7 @@ pub fn panel_html() -> String {
                 sslCerts: [],
                 workers: [],
                 shortenLinks: [],
+                shortenUrl: '',
                 files: [],
                 users: [],
                 listeners: [],
@@ -1680,6 +1688,12 @@ pub fn panel_html() -> String {
                         const res = await this.api('/shorten-links');
                         this.shortenLinks = res.data || [];
                     } catch (e) { console.warn(e); }
+                },
+                async createShorten() {
+                    if (!this.shortenUrl) return;
+                    await this.api('/shorten-links','POST',{url:this.shortenUrl});
+                    this.shortenUrl='';
+                    await this.fetchShorten();
                 },
 
                 async fetchUsers() {
