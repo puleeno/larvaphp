@@ -25,6 +25,7 @@ pub mod imp {
     use quiche::h3;
     use quiche::h3::NameValue;
 
+    use crate::error_page;
     use crate::errors::{Error, Result};
     use crate::server::Server;
 
@@ -45,6 +46,25 @@ pub mod imp {
     /// Max requests waiting to be handed to the PHP/static-file workers.
     const REQUEST_QUEUE_CAP: usize = 256;
 
+    /// Embedded PHP's compiler needs far more stack than Rust's default 2 MiB
+    /// worker stack. With the default, PHP aborts every request with
+    /// "Maximum call stack size of 2048000 bytes ... Infinite recursion?" even
+    /// for a trivial script. Match the 64 MiB stack used by the embedded tests.
+    pub(crate) const H3_WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+    /// Minimal headers for HTTP/3 errors produced before the shared request
+    /// core runs. `content-length` is added by `send_h3_response`.
+    fn direct_error_headers() -> Vec<(String, String)> {
+        vec![
+            ("content-type".to_string(), "text/html; charset=UTF-8".to_string()),
+            ("cache-control".to_string(), "no-store".to_string()),
+            ("server".to_string(), "LarvaPHP".to_string()),
+            ("x-content-type-options".to_string(), "nosniff".to_string()),
+            ("x-frame-options".to_string(), "DENY".to_string()),
+            ("referrer-policy".to_string(), "no-referrer".to_string()),
+        ]
+    }
+
     /// A response that could not be fully written in one pass (flow control).
     struct PartialResponse {
         headers: Option<Vec<h3::Header>>,
@@ -61,6 +81,59 @@ pub mod imp {
         method: String,
         path: String,
         headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    /// An in-progress HTTP/3 request whose body is still being received.
+    struct PartialRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    /// Convert HTTP/3 header blocks into the `(method, path, headers)` tuple
+    /// consumed by `Server::handle_request_parts`.
+    ///
+    /// Browsers normally send `:authority` but no `host` field. The TCP path
+    /// gets that mapping from Hyper for free; the QUIC path must do it here,
+    /// otherwise PHP sees `SERVER_NAME=localhost` and WordPress can enter a
+    /// redirect/bootstrap loop that surfaces as a 500.
+    pub(crate) fn h3_request_parts(
+        headers: &[h3::Header],
+    ) -> (String, String, Vec<(String, String)>) {
+        let mut method = String::from("GET");
+        let mut path = String::from("/");
+        let mut authority = String::new();
+        let mut req_headers: Vec<(String, String)> = Vec::new();
+
+        for h in headers {
+            match h.name() {
+                b":method" => method = String::from_utf8_lossy(h.value()).to_string(),
+                b":path" => path = String::from_utf8_lossy(h.value()).to_string(),
+                b":authority" => {
+                    authority = String::from_utf8_lossy(h.value()).to_string();
+                }
+                b":scheme" | b":status" => {}
+                name => {
+                    req_headers.push((
+                        String::from_utf8_lossy(name).to_string(),
+                        String::from_utf8_lossy(h.value()).to_string(),
+                    ));
+                }
+            }
+        }
+
+        // Explicit `host` wins; otherwise synthesise it from `:authority`.
+        if !authority.is_empty()
+            && !req_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            req_headers.push(("host".to_string(), authority));
+        }
+
+        (method, path, req_headers)
     }
 
     /// A finished request waiting to be written by the listener thread.
@@ -74,6 +147,7 @@ pub mod imp {
     struct Client {
         conn: quiche::Connection,
         http3_conn: Option<h3::Connection>,
+        partial_requests: HashMap<u64, PartialRequest>,
         partial_responses: HashMap<u64, PartialResponse>,
     }
 
@@ -259,6 +333,7 @@ pub mod imp {
                         Client {
                             conn,
                             http3_conn: None,
+                            partial_requests: HashMap::new(),
                             partial_responses: HashMap::new(),
                         },
                     );
@@ -288,25 +363,41 @@ pub mod imp {
                 }
 
                 // Process HTTP/3 events.
-                if let Some(h3c) = client.http3_conn.as_mut() {
+                if client.http3_conn.is_some() {
                     loop {
-                        match h3c.poll(&mut client.conn) {
+                        let event = {
+                            let h3c = client.http3_conn.as_mut().unwrap();
+                            h3c.poll(&mut client.conn)
+                        };
+                        match event {
                             Ok((stream_id, h3::Event::Headers { list, .. })) => {
-                                handle_request(
-                                    &job_tx,
+                                handle_headers(&key, stream_id, &list, &mut client.partial_requests);
+                            }
+                            Ok((stream_id, h3::Event::Data)) => {
+                                let h3c = client.http3_conn.as_mut().unwrap();
+                                handle_data(
                                     &mut client.conn,
                                     h3c,
-                                    &key,
                                     stream_id,
-                                    &list,
+                                    &mut client.partial_requests,
                                     &mut client.partial_responses,
                                 );
                             }
-                            Ok((_, h3::Event::Data))
-                            | Ok((_, h3::Event::Finished))
-                            | Ok((_, h3::Event::Reset { .. }))
-                            | Ok((_, h3::Event::PriorityUpdate))
-                            | Ok((_, h3::Event::GoAway)) => {}
+                            Ok((stream_id, h3::Event::Finished)) => {
+                                dispatch_request(
+                                    &job_tx,
+                                    &mut client.conn,
+                                    client.http3_conn.as_mut().unwrap(),
+                                    &key,
+                                    stream_id,
+                                    &mut client.partial_requests,
+                                    &mut client.partial_responses,
+                                );
+                            }
+                            Ok((stream_id, h3::Event::Reset { .. })) => {
+                                client.partial_requests.remove(&stream_id);
+                            }
+                            Ok((_, h3::Event::PriorityUpdate)) | Ok((_, h3::Event::GoAway)) => {}
                             Err(h3::Error::Done) => break,
                             Err(_) => break,
                         }
@@ -381,13 +472,14 @@ pub mod imp {
                 ),
                 Err(e) => {
                     tracing::warn!("HTTP/3 request failed: {}", e);
+                    let body = error_page::html(StatusCode::INTERNAL_SERVER_ERROR);
                     send_h3_response(
                         &mut client.conn,
                         h3c,
                         done.stream_id,
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &[],
-                        b"Internal Server Error",
+                        &direct_error_headers(),
+                        &body,
                         &mut client.partial_responses,
                     );
                 }
@@ -418,10 +510,11 @@ pub mod imp {
             let tx = result_tx.clone();
             std::thread::Builder::new()
                 .name(format!("larva-h3-worker-{id}"))
+                .stack_size(H3_WORKER_STACK_SIZE)
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
                         let result = server
-                            .handle_request_parts(&job.method, &job.path, &job.headers, &[])
+                            .handle_request_parts(&job.method, &job.path, &job.headers, &job.body)
                             .map_err(|e| e.to_string());
                         let _ = tx.send(CompletedRequest {
                             client_key: job.client_key,
@@ -434,54 +527,107 @@ pub mod imp {
         }
     }
 
-    /// Parse an incoming request and hand it to a worker thread. Keeping the
-    /// listener free is essential: executing PHP inline here serialised every
-    /// HTTP/3 request (and stalled QUIC timers) for the whole process.
-    fn handle_request(
+    /// Buffer request headers until the body is fully received.
+    fn handle_headers(
+        client_key: &[u8],
+        stream_id: u64,
+        headers: &[h3::Header],
+        partial_requests: &mut HashMap<u64, PartialRequest>,
+    ) {
+        let (method, path, req_headers) = h3_request_parts(headers);
+        partial_requests.insert(
+            stream_id,
+            PartialRequest {
+                method,
+                path,
+                headers: req_headers,
+                body: Vec::new(),
+            },
+        );
+        let _ = client_key;
+    }
+
+    /// Read request body chunks for an in-progress request.
+    fn handle_data(
+        conn: &mut quiche::Connection,
+        http3_conn: &mut h3::Connection,
+        stream_id: u64,
+        partial_requests: &mut HashMap<u64, PartialRequest>,
+        partial_responses: &mut HashMap<u64, PartialResponse>,
+    ) {
+        let mut buf = [0u8; 65535];
+        loop {
+            match http3_conn.recv_body(conn, stream_id, &mut buf) {
+                Ok(read) => {
+                    let Some(req) = partial_requests.get_mut(&stream_id) else {
+                        continue;
+                    };
+                    let max_body = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                        .unwrap_or(10 * 1024 * 1024);
+                    // Hard cap to avoid unbounded memory usage from HTTP/3 clients.
+                    let limit = max_body.max(10 * 1024 * 1024);
+                    if req.body.len().saturating_add(read) > limit {
+                        partial_requests.remove(&stream_id);
+                        let body = error_page::html(StatusCode::PAYLOAD_TOO_LARGE);
+                        send_h3_response(
+                            conn,
+                            http3_conn,
+                            stream_id,
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            &direct_error_headers(),
+                            &body,
+                            partial_responses,
+                        );
+                        let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Read, 0);
+                        break;
+                    }
+                    req.body.extend_from_slice(&buf[..read]);
+                }
+                Err(h3::Error::Done) => break,
+                Err(_) => {
+                    partial_requests.remove(&stream_id);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Dispatch a fully received request to a worker thread.
+    fn dispatch_request(
         job_tx: &Sender<PendingRequest>,
         conn: &mut quiche::Connection,
         http3_conn: &mut h3::Connection,
         client_key: &[u8],
         stream_id: u64,
-        headers: &[h3::Header],
+        partial_requests: &mut HashMap<u64, PartialRequest>,
         partial_responses: &mut HashMap<u64, PartialResponse>,
     ) {
-        // Stop reading the request stream; we decide the response from headers.
-        let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Read, 0);
-
-        let mut method = String::from("GET");
-        let mut path = String::from("/");
-        let mut req_headers: Vec<(String, String)> = Vec::new();
-        for h in headers {
-            match h.name() {
-                b":method" => method = String::from_utf8_lossy(h.value()).to_string(),
-                b":path" => path = String::from_utf8_lossy(h.value()).to_string(),
-                b":authority" | b":scheme" | b":status" => {}
-                name => {
-                    req_headers.push((
-                        String::from_utf8_lossy(name).to_string(),
-                        String::from_utf8_lossy(h.value()).to_string(),
-                    ));
-                }
-            }
-        }
+        let Some(req) = partial_requests.remove(&stream_id) else {
+            return;
+        };
 
         let job = PendingRequest {
             client_key: client_key.to_vec(),
             stream_id,
-            method,
-            path,
-            headers: req_headers,
+            method: req.method,
+            path: req.path,
+            headers: req.headers,
+            body: req.body,
         };
         if job_tx.try_send(job).is_err() {
             tracing::warn!("HTTP/3 request queue full, returning 503");
+            let body = error_page::html(StatusCode::SERVICE_UNAVAILABLE);
             send_h3_response(
                 conn,
                 http3_conn,
                 stream_id,
                 StatusCode::SERVICE_UNAVAILABLE,
-                &[],
-                b"Service Unavailable",
+                &direct_error_headers(),
+                &body,
                 partial_responses,
             );
         }
@@ -497,24 +643,31 @@ pub mod imp {
         body: &[u8],
         partial_responses: &mut HashMap<u64, PartialResponse>,
     ) {
-        // Build HTTP/3 response headers.
+        // Build HTTP/3 response headers. Preserve an explicit content-length
+        // (notably the error page's length on HEAD requests); only synthesize
+        // one when the shared core did not provide it.
         let mut out_headers = vec![h3::Header::new(
             b":status",
             status.as_u16().to_string().as_bytes(),
         )];
+        let mut has_content_length = false;
         for (name, value) in resp_headers {
-            if name.eq_ignore_ascii_case("content-length")
-                || name.eq_ignore_ascii_case("connection")
+            if name.eq_ignore_ascii_case("content-length") {
+                has_content_length = true;
+                out_headers.push(h3::Header::new(name.as_bytes(), value.as_bytes()));
+                continue;
+            }
+            if name.eq_ignore_ascii_case("connection")
                 || name.eq_ignore_ascii_case("transfer-encoding")
             {
                 continue;
             }
             out_headers.push(h3::Header::new(name.as_bytes(), value.as_bytes()));
         }
-        out_headers.push(h3::Header::new(
-            b"content-length",
-            body.len().to_string().as_bytes(),
-        ));
+        let content_length = body.len().to_string();
+        if !has_content_length {
+            out_headers.push(h3::Header::new(b"content-length", content_length.as_bytes()));
+        }
 
         // Send headers, handling flow control.
         match http3_conn.send_response(conn, stream_id, &out_headers, false) {
@@ -653,7 +806,11 @@ pub use imp::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "http3")]
+    use super::imp::{h3_request_parts, H3_WORKER_STACK_SIZE};
     use crate::server::Server;
+    #[cfg(feature = "http3")]
+    use quiche::h3;
     use std::sync::Arc;
 
     fn test_server() -> Arc<Server> {
@@ -718,6 +875,115 @@ mod tests {
             test_server(),
         );
         assert!(h3.run().is_err());
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn h3_request_parts_maps_authority_to_host() {
+        let headers = vec![
+            h3::Header::new(b":method", b"GET"),
+            h3::Header::new(b":scheme", b"https"),
+            h3::Header::new(b":authority", b"nghesachxua.vn"),
+            h3::Header::new(b":path", b"/"),
+            h3::Header::new(b"user-agent", b"Waterfox"),
+        ];
+
+        let (method, path, headers) = h3_request_parts(&headers);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/");
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "host" && value == "nghesachxua.vn"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "user-agent" && value == "Waterfox"));
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn h3_request_parts_keeps_explicit_host() {
+        let headers = vec![
+            h3::Header::new(b":method", b"GET"),
+            h3::Header::new(b":authority", b"ignored.example"),
+            h3::Header::new(b":path", b"/"),
+            h3::Header::new(b"host", b"nghesachxua.vn"),
+        ];
+
+        let (_, _, headers) = h3_request_parts(&headers);
+        let hosts: Vec<&String> = headers
+            .iter()
+            .filter_map(|(name, value)| name.eq_ignore_ascii_case("host").then_some(value))
+            .collect();
+        assert_eq!(hosts, vec![&"nghesachxua.vn".to_string()]);
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn h3_worker_stack_is_large_enough_for_php() {
+        assert!(H3_WORKER_STACK_SIZE >= 16 * 1024 * 1024);
+
+        // Exercise a real thread with the production stack size, not just the
+        // constant, so a platform that ignores/clamps it is caught here.
+        let parts = std::thread::Builder::new()
+            .stack_size(H3_WORKER_STACK_SIZE)
+            .spawn(|| {
+                let headers = [
+                    h3::Header::new(b":method", b"GET"),
+                    h3::Header::new(b":authority", b"nghesachxua.vn"),
+                    h3::Header::new(b":path", b"/probe.php"),
+                ];
+                h3_request_parts(&headers)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        assert_eq!(parts.0, "GET");
+        assert_eq!(parts.1, "/probe.php");
+    }
+
+    #[cfg(all(feature = "http3", feature = "embedded"))]
+    #[test]
+    fn h3_worker_thread_does_not_inherit_php_stack_guard() {
+        use crate::runtime::executor::Request;
+
+        let dir = std::env::temp_dir().join(format!(
+            "larva-h3-php-stack-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("stack-probe.php");
+        std::fs::write(&script, "<?php echo 'h3-stack-ok';").unwrap();
+        let script_path = script.to_string_lossy().to_string();
+
+        // Initialise PHP on this thread first, like a TCP request arriving
+        // before the first QUIC request does in production. A fixed stack
+        // limit cached at startup then made every H3 worker request fail.
+        crate::embed_php::execute_script(&script_path).unwrap();
+
+        let worker_script = script_path.clone();
+        let response = std::thread::Builder::new()
+            .stack_size(H3_WORKER_STACK_SIZE)
+            .spawn(move || {
+                crate::embed_php::execute_request(&Request {
+                    method: "GET".into(),
+                    uri: "/stack-probe.php".into(),
+                    headers: vec![("host".into(), "example.test".into())],
+                    body: Vec::new(),
+                    script_path: worker_script,
+                    server_name: "example.test".into(),
+                    server_port: "443".into(),
+                    script_name: "/stack-probe.php".into(),
+                })
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect("embedded PHP must run on an H3-sized worker stack");
+
+        assert_eq!(String::from_utf8_lossy(&response.body), "h3-stack-ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "http3")]
