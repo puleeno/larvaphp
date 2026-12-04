@@ -157,6 +157,8 @@ pub struct Server {
     pub php_ini: HashMap<String, String>,
     /// Read-only edge cache for pre-rendered CMS pages (Jankx page cache).
     pub edge_cache: Arc<EdgeCache>,
+    /// Optional .htaccess rewrite rules loaded from document root.
+    pub htaccess: Option<Arc<crate::config::RewriteMiddleware>>,
 }
 
 /// Cached file metadata (nginx open_file_cache equivalent).
@@ -330,6 +332,7 @@ impl Server {
             rate_limiter: RateLimiter::new(RateLimitConfig::default()),
             max_body_size: 10 * 1024 * 1024, // 10 MB
             php_ini: HashMap::new(),
+            htaccess: crate::config::RewriteMiddleware::from_root_htaccess(&abs_root).map(Arc::new),
             edge_cache: Arc::new(EdgeCache::new(&abs_root)),
         })
     }
@@ -352,6 +355,7 @@ impl Server {
             rate_limiter: RateLimiter::new(RateLimitConfig::default()),
             max_body_size: 10 * 1024 * 1024, // 10 MB
             php_ini: HashMap::new(),
+            htaccess: None,
             edge_cache: Arc::new(EdgeCache::new("")),
         }
     }
@@ -521,15 +525,29 @@ impl Server {
         }
 
         // Determine the script filename
+        let mut request_uri = ctx.request_uri.as_str().to_string();
+        if self.htaccess.is_none() {
+            // fallback: WordPress-style permalink support when no .htaccess loaded
+        } else if let Some(ht) = &self.htaccess {
+            let headers: Vec<(String, String)> = req
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            if let Some(rewritten) = ht.apply_path(&request_uri, &headers, &self.root) {
+                request_uri = rewritten;
+            }
+        }
+
         let script_path = if let Some(ws) = worker_script {
             ws
         } else {
-            self.resolve_script_path(ctx.request_uri.as_str())?
+            self.resolve_script_path(&request_uri)?
         };
 
         // If the resolved path doesn't exist, try index.php (WordPress permalinks)
         let script_path = if !std::path::Path::new(&script_path).exists() {
-            let alt = self.resolve_index_php(ctx.request_uri.as_str());
+            let alt = self.resolve_index_php(&request_uri);
             match alt {
                 Some(ref p) if std::path::Path::new(p).exists() => alt.unwrap(),
                 _ => {
@@ -686,9 +704,17 @@ impl Server {
         }
 
         // Resolve the script path.
-        let script_path = self.resolve_script_path(uri)?;
+        let mut request_uri = uri.to_string();
+        if let Some(ht) = &self.htaccess {
+            let headers_vec: Vec<(String, String)> = req_headers.iter().map(|(k,v)| (k.clone(), v.clone())).collect();
+            if let Some(rewritten) = ht.apply_path(&request_uri, &headers_vec, &self.root) {
+                request_uri = rewritten;
+            }
+        }
+
+        let script_path = self.resolve_script_path(&request_uri)?;
         let script_path = if !std::path::Path::new(&script_path).exists() {
-            match self.resolve_index_php(uri) {
+            match self.resolve_index_php(&request_uri) {
                 Some(p) if std::path::Path::new(&p).exists() => p,
                 _ => {
                     let (headers, body) =
@@ -1509,13 +1535,9 @@ pub fn find_php_cgi() -> Option<String> {
 /// per-request cost is a hash lookup + mutex (no disk I/O after first write).
 ///
 /// The built-in [`crate::runtime::php_ini::IniEntriesResolver`] entries are
-/// always prepended. They enable **opcache** with a persistent file cache,
-/// which is what turns a ~900 ms first request into ~100 ms warm requests:
-/// bytecode is compiled once and reused instead of being recompiled per request.
+/// always prepended. They contain runtime-safety directives only; performance
+/// tuning such as opcache belongs in php.ini/conf.d.
 pub(crate) fn write_ini_overrides(php_ini: &HashMap<String, String>) -> Option<std::path::PathBuf> {
-    // Built-in entries first, in their declared order. Order matters:
-    // `zend_extension=php_opcache.dll` must precede the `opcache.*` directives
-    // that configure it.
     let built_in = crate::runtime::php_ini::IniEntriesResolver::entries();
     // Caller-supplied overrides, sorted by key for a deterministic file.
     let mut user: Vec<(&String, &String)> = php_ini.iter().collect();

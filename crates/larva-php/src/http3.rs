@@ -81,6 +81,15 @@ pub mod imp {
         method: String,
         path: String,
         headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    /// An in-progress HTTP/3 request whose body is still being received.
+    struct PartialRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
     }
 
     /// Convert HTTP/3 header blocks into the `(method, path, headers)` tuple
@@ -138,6 +147,7 @@ pub mod imp {
     struct Client {
         conn: quiche::Connection,
         http3_conn: Option<h3::Connection>,
+        partial_requests: HashMap<u64, PartialRequest>,
         partial_responses: HashMap<u64, PartialResponse>,
     }
 
@@ -323,6 +333,7 @@ pub mod imp {
                         Client {
                             conn,
                             http3_conn: None,
+                            partial_requests: HashMap::new(),
                             partial_responses: HashMap::new(),
                         },
                     );
@@ -352,25 +363,41 @@ pub mod imp {
                 }
 
                 // Process HTTP/3 events.
-                if let Some(h3c) = client.http3_conn.as_mut() {
+                if client.http3_conn.is_some() {
                     loop {
-                        match h3c.poll(&mut client.conn) {
+                        let event = {
+                            let h3c = client.http3_conn.as_mut().unwrap();
+                            h3c.poll(&mut client.conn)
+                        };
+                        match event {
                             Ok((stream_id, h3::Event::Headers { list, .. })) => {
-                                handle_request(
-                                    &job_tx,
+                                handle_headers(&key, stream_id, &list, &mut client.partial_requests);
+                            }
+                            Ok((stream_id, h3::Event::Data)) => {
+                                let h3c = client.http3_conn.as_mut().unwrap();
+                                handle_data(
                                     &mut client.conn,
                                     h3c,
-                                    &key,
                                     stream_id,
-                                    &list,
+                                    &mut client.partial_requests,
                                     &mut client.partial_responses,
                                 );
                             }
-                            Ok((_, h3::Event::Data))
-                            | Ok((_, h3::Event::Finished))
-                            | Ok((_, h3::Event::Reset { .. }))
-                            | Ok((_, h3::Event::PriorityUpdate))
-                            | Ok((_, h3::Event::GoAway)) => {}
+                            Ok((stream_id, h3::Event::Finished)) => {
+                                dispatch_request(
+                                    &job_tx,
+                                    &mut client.conn,
+                                    client.http3_conn.as_mut().unwrap(),
+                                    &key,
+                                    stream_id,
+                                    &mut client.partial_requests,
+                                    &mut client.partial_responses,
+                                );
+                            }
+                            Ok((stream_id, h3::Event::Reset { .. })) => {
+                                client.partial_requests.remove(&stream_id);
+                            }
+                            Ok((_, h3::Event::PriorityUpdate)) | Ok((_, h3::Event::GoAway)) => {}
                             Err(h3::Error::Done) => break,
                             Err(_) => break,
                         }
@@ -487,7 +514,7 @@ pub mod imp {
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
                         let result = server
-                            .handle_request_parts(&job.method, &job.path, &job.headers, &[])
+                            .handle_request_parts(&job.method, &job.path, &job.headers, &job.body)
                             .map_err(|e| e.to_string());
                         let _ = tx.send(CompletedRequest {
                             client_key: job.client_key,
@@ -500,29 +527,96 @@ pub mod imp {
         }
     }
 
-    /// Parse an incoming request and hand it to a worker thread. Keeping the
-    /// listener free is essential: executing PHP inline here serialised every
-    /// HTTP/3 request (and stalled QUIC timers) for the whole process.
-    fn handle_request(
+    /// Buffer request headers until the body is fully received.
+    fn handle_headers(
+        client_key: &[u8],
+        stream_id: u64,
+        headers: &[h3::Header],
+        partial_requests: &mut HashMap<u64, PartialRequest>,
+    ) {
+        let (method, path, req_headers) = h3_request_parts(headers);
+        partial_requests.insert(
+            stream_id,
+            PartialRequest {
+                method,
+                path,
+                headers: req_headers,
+                body: Vec::new(),
+            },
+        );
+        let _ = client_key;
+    }
+
+    /// Read request body chunks for an in-progress request.
+    fn handle_data(
+        conn: &mut quiche::Connection,
+        http3_conn: &mut h3::Connection,
+        stream_id: u64,
+        partial_requests: &mut HashMap<u64, PartialRequest>,
+        partial_responses: &mut HashMap<u64, PartialResponse>,
+    ) {
+        let mut buf = [0u8; 65535];
+        loop {
+            match http3_conn.recv_body(conn, stream_id, &mut buf) {
+                Ok(read) => {
+                    let Some(req) = partial_requests.get_mut(&stream_id) else {
+                        continue;
+                    };
+                    let max_body = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                        .unwrap_or(10 * 1024 * 1024);
+                    // Hard cap to avoid unbounded memory usage from HTTP/3 clients.
+                    let limit = max_body.max(10 * 1024 * 1024);
+                    if req.body.len().saturating_add(read) > limit {
+                        partial_requests.remove(&stream_id);
+                        let body = error_page::html(StatusCode::PAYLOAD_TOO_LARGE);
+                        send_h3_response(
+                            conn,
+                            http3_conn,
+                            stream_id,
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            &direct_error_headers(),
+                            &body,
+                            partial_responses,
+                        );
+                        let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Read, 0);
+                        break;
+                    }
+                    req.body.extend_from_slice(&buf[..read]);
+                }
+                Err(h3::Error::Done) => break,
+                Err(_) => {
+                    partial_requests.remove(&stream_id);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Dispatch a fully received request to a worker thread.
+    fn dispatch_request(
         job_tx: &Sender<PendingRequest>,
         conn: &mut quiche::Connection,
         http3_conn: &mut h3::Connection,
         client_key: &[u8],
         stream_id: u64,
-        headers: &[h3::Header],
+        partial_requests: &mut HashMap<u64, PartialRequest>,
         partial_responses: &mut HashMap<u64, PartialResponse>,
     ) {
-        // Stop reading the request stream; we decide the response from headers.
-        let _ = conn.stream_shutdown(stream_id, quiche::Shutdown::Read, 0);
-
-        let (method, path, req_headers) = h3_request_parts(headers);
+        let Some(req) = partial_requests.remove(&stream_id) else {
+            return;
+        };
 
         let job = PendingRequest {
             client_key: client_key.to_vec(),
             stream_id,
-            method,
-            path,
-            headers: req_headers,
+            method: req.method,
+            path: req.path,
+            headers: req.headers,
+            body: req.body,
         };
         if job_tx.try_send(job).is_err() {
             tracing::warn!("HTTP/3 request queue full, returning 503");

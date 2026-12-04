@@ -100,14 +100,10 @@ impl PhpIniResolver for PathResolver {
     }
 }
 
-/// Always-on INI directives, most importantly **opcache**.
+/// Always-on INI directives that are required for correct runtime behavior.
 ///
-/// Without these, every request recompiles all PHP bytecode from scratch, which
-/// is the dominant cost for a CMS such as WordPress (~700 ms vs ~100 ms).
-///
-/// `opcache.file_cache` is what makes the cache survive across the short-lived
-/// `php-cgi.exe` processes spawned by the CGI transport: compiled bytecode is
-/// persisted to disk and reloaded instead of being recompiled.
+/// Opcache is intentionally **not** hardcoded here. Configure opcache in php.ini
+/// (or a scanned conf.d file) so operators can tune/disable it without rebuilding.
 pub struct IniEntriesResolver;
 
 impl IniEntriesResolver {
@@ -118,28 +114,7 @@ impl IniEntriesResolver {
 
     /// Build the default `ini_entries` string.
     pub fn entries() -> String {
-        let cache_dir = Self::file_cache_dir();
-        let _ = std::fs::create_dir_all(&cache_dir);
-
         let mut entries = String::new();
-        // Note: the system php.ini already loads opcache (zend_extension=opcache),
-        // so we must NOT add `zend_extension=php_opcache.dll` here or it will be
-        // loaded twice ("Cannot load Zend OPcache - it was already loaded").
-        // These opcache.* directives configure the already-loaded extension.
-        entries.push_str("opcache.enable=1\n");
-        entries.push_str("opcache.enable_cli=1\n");
-        // Persist compiled bytecode so it is reused across processes.
-        entries.push_str(&format!("opcache.file_cache={}\n", cache_dir.to_string_lossy()));
-        // Prefer the shared-memory cache, fall back to the file cache.
-        entries.push_str("opcache.file_cache_only=0\n");
-        // Never re-check mtimes: production semantics, biggest win.
-        entries.push_str("opcache.validate_timestamps=0\n");
-        entries.push_str("opcache.revalidate_freq=0\n");
-        entries.push_str("opcache.memory_consumption=512\n");
-        entries.push_str("opcache.interned_strings_buffer=32\n");
-        entries.push_str("opcache.max_accelerated_files=100000\n");
-        entries.push_str("opcache.save_comments=1\n");
-        entries.push_str("opcache.fast_shutdown=1\n");
         // Auto-detect the current thread's stack. A fixed positive limit was
         // measured against the thread that initialised PHP, so requests on a
         // different thread (HTTP/3 workers) failed immediately with a false
@@ -211,17 +186,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entries_enable_opcache() {
-        let entries = IniEntriesResolver::entries();
-        assert!(entries.contains("opcache.enable=1"));
-        assert!(entries.contains("opcache.file_cache="));
-        assert!(entries.contains("opcache.validate_timestamps=0"));
-    }
-
-    #[test]
     fn entries_use_per_thread_stack_detection() {
         let entries = IniEntriesResolver::entries();
         assert!(entries.contains("zend.max_allowed_stack_size=0"));
+    }
+
+    #[test]
+    fn entries_do_not_hardcode_opcache() {
+        let entries = IniEntriesResolver::entries();
+        assert!(
+            !entries.contains("opcache."),
+            "opcache must be configured via php.ini, not hardcoded: {}",
+            entries
+        );
     }
 
     #[test]
@@ -231,10 +208,10 @@ mod tests {
     }
 
     #[test]
-    fn chain_includes_opcache_entries() {
+    fn chain_includes_runtime_entries() {
         let cfg = resolve();
         let entries = cfg.entries.expect("entries must always be present");
-        assert!(entries.contains("opcache.enable=1"));
+        assert!(entries.contains("zend.max_allowed_stack_size=0"));
     }
 
     #[test]
@@ -261,35 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn entries_enable_opcache_cli() {
-        let entries = IniEntriesResolver::entries();
-        assert!(
-            entries.contains("opcache.enable_cli=1"),
-            "opcache.enable_cli must be 1 for embedded SAPI"
-        );
-    }
-
-    #[test]
-    fn entries_disable_timestamp_validation() {
-        // Production semantics: never re-check file mtimes.
-        let entries = IniEntriesResolver::entries();
-        assert!(entries.contains("opcache.validate_timestamps=0"));
-        assert!(entries.contains("opcache.revalidate_freq=0"));
-    }
-
-    #[test]
-    fn entries_set_memory_limits() {
-        let entries = IniEntriesResolver::entries();
-        assert!(entries.contains("opcache.memory_consumption=512"));
-        assert!(entries.contains("opcache.interned_strings_buffer=32"));
-        assert!(entries.contains("opcache.max_accelerated_files=100000"));
-    }
-
-    #[test]
-    fn entries_include_file_cache() {
-        let entries = IniEntriesResolver::entries();
-        assert!(entries.contains("opcache.file_cache="));
-        assert!(entries.contains("opcache.file_cache_only=0"));
+    fn file_cache_dir_can_be_created() {
+        let dir = IniEntriesResolver::file_cache_dir();
+        assert!(dir.exists() || std::fs::create_dir_all(&dir).is_ok());
     }
 
     // ---- IniEntriesResolver ----
@@ -301,14 +252,6 @@ mod tests {
         assert!(cfg.entries.is_some());
         assert!(cfg.path.is_none());
         assert!(cfg.dir.is_none());
-    }
-
-    #[test]
-    fn file_cache_dir_can_be_created() {
-        let dir = IniEntriesResolver::file_cache_dir();
-        // entries() creates the dir; verify it exists after calling entries().
-        let _ = IniEntriesResolver::entries();
-        assert!(dir.exists() || std::fs::create_dir_all(&dir).is_ok());
     }
 
     // ---- ChainResolver ordering ----

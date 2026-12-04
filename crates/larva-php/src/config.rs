@@ -459,35 +459,141 @@ impl RewriteRule {
 }
 
 /// Rewrite middleware implementing .htaccess-style mod_rewrite.
+#[derive(Debug, Clone, Default)]
+struct RewriteCond {
+    test: String,
+    pattern: String,
+    _flags: String,
+}
+
+impl RewriteCond {
+    fn matches(&self, uri_path: &str, headers: &[(String, String)], root: &str) -> bool {
+        let test = self.test.trim();
+        let value = if test.eq_ignore_ascii_case("%{REQUEST_FILENAME}") {
+            let rel = uri_path.trim_start_matches('/');
+            let mut p = std::path::PathBuf::from(root);
+            p.push(rel);
+            p.to_string_lossy().to_string()
+        } else if test.eq_ignore_ascii_case("%{REQUEST_URI}") {
+            uri_path.to_string()
+        } else if let Some(h) = test.strip_prefix("%{HTTP_").and_then(|s| s.strip_suffix('}')) {
+            let name = h.to_ascii_lowercase().replace('_', "-");
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        } else if test.starts_with("%{") && test.ends_with('}') {
+            String::new()
+        } else {
+            test.to_string()
+        };
+        let pat = self.pattern.trim();
+        let neg = pat.starts_with('!');
+        let pat = if neg { pat[1..].trim() } else { pat };
+        let result = if pat == "-f" {
+            std::path::Path::new(&value).is_file()
+        } else if pat == "-d" {
+            std::path::Path::new(&value).is_dir()
+        } else if let Ok(re) = Regex::new(pat) {
+            re.is_match(&value)
+        } else {
+            value == pat
+        };
+        if neg { !result } else { result }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HtaccessRule {
+    conds: Vec<RewriteCond>,
+    pattern: Regex,
+    replacement: String,
+    flag: RewriteFlag,
+}
+
 pub struct RewriteMiddleware {
-    rules: Arc<[RewriteRule]>,
+    rules: Arc<[HtaccessRule]>,
 }
 
 impl RewriteMiddleware {
     pub fn new(rules: Vec<RewriteRule>) -> Self {
-        Self { rules: rules.into_iter().collect() }
+        let rules = rules
+            .into_iter()
+            .map(|r| HtaccessRule {
+                conds: Vec::new(),
+                pattern: r.pattern,
+                replacement: r.replacement,
+                flag: r.flag,
+            })
+            .collect();
+        Self { rules }
     }
 
     pub fn from_htaccess(content: &str) -> Result<Self> {
+        Self::from_htaccess_with_base(content, "")
+    }
+
+    pub fn from_htaccess_with_base(content: &str, base: &str) -> Result<Self> {
         let mut rules = Vec::new();
+        let mut pending_conds: Vec<RewriteCond> = Vec::new();
+        let mut rewrite_base = base.trim().to_string();
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') { continue; }
+            if let Some(rest) = line.strip_prefix("RewriteBase ") {
+                rewrite_base = rest.trim().to_string();
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("RewriteCond ") {
+                let parts: Vec<&str> = rest.splitn(3, char::is_whitespace).collect();
+                if parts.len() >= 2 {
+                    pending_conds.push(RewriteCond {
+                        test: parts[0].to_string(),
+                        pattern: parts[1].to_string(),
+                        _flags: parts.get(2).unwrap_or(&"").to_string(),
+                    });
+                }
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("RewriteRule ") {
                 let parts: Vec<&str> = rest.splitn(3, char::is_whitespace).collect();
                 if parts.len() >= 2 {
                     let pattern = parts[0];
-                    let replacement = parts[1];
-                    let flag = if parts.len() > 2 && parts[2].contains("[L]") {
+                    let replacement_raw = parts[1];
+                    let flags = parts.get(2).unwrap_or(&"");
+                    let flag = if flags.contains("[L") || flags.contains(",L") {
                         RewriteFlag::Last
+                    } else if flags.contains("[R") {
+                        RewriteFlag::Redirect
                     } else {
                         RewriteFlag::Next
                     };
-                    rules.push(RewriteRule::new(pattern, replacement, flag)?);
+                    let replacement = if replacement_raw.starts_with('/') || replacement_raw.starts_with("http://") || replacement_raw.starts_with("https://") || replacement_raw == "-" {
+                        replacement_raw.to_string()
+                    } else if rewrite_base.is_empty() {
+                        format!("/{}", replacement_raw.trim_start_matches("./"))
+                    } else {
+                        let base = if rewrite_base.ends_with('/') { rewrite_base.clone() } else { format!("{}/", rewrite_base) };
+                        format!("{}{}", base, replacement_raw.trim_start_matches("./"))
+                    };
+                    let re = Regex::new(pattern)
+                        .map_err(|e| Error::Ffi(format!("invalid rewrite regex '{}': {}", pattern, e)))?;
+                    rules.push(HtaccessRule {
+                        conds: std::mem::take(&mut pending_conds),
+                        pattern: re,
+                        replacement,
+                        flag,
+                    });
                 }
+                continue;
+            }
+            // non-rule line resets pending conds in simple parser
+            if !line.starts_with("Rewrite") {
+                pending_conds.clear();
             }
         }
-        Ok(Self::new(rules))
+        Ok(Self { rules: rules.into_iter().collect() })
     }
 }
 
@@ -497,27 +603,46 @@ impl Middleware for RewriteMiddleware {
     fn handle(
         &self,
         req: &mut Request<()>,
-        _config: &ServerConfig,
+        config: &ServerConfig,
     ) -> Result<Option<Response<Full<Bytes>>>> {
-        let uri = req.uri().to_string();
+        let uri = req.uri().path().to_string();
+        let query = req.uri().query().map(|q| q.to_string());
+        let headers: Vec<(String, String)> = req
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        let root = config.root.to_string_lossy();
         for rule in self.rules.iter() {
-            if let Some(new_path) = rule.apply(&uri) {
-                // Rebuild URI with rewritten path
-                let new_uri = if let Some(query) = uri.split_once('?') {
-                    format!("{}?{}", new_path, query.1)
-                } else {
-                    new_path
-                };
-                if let Ok(parsed) = new_uri.parse::<hyper::Uri>() {
+            let cond_ok = rule.conds.iter().all(|c| c.matches(&uri, &headers, &root));
+            if !cond_ok {
+                continue;
+            }
+            if rule.pattern.is_match(&uri) {
+                let mut new_path = rule.pattern.replace_all(&uri, &rule.replacement).to_string();
+                if new_path == "-" {
+                    match rule.flag {
+                        RewriteFlag::Last => return Ok(None),
+                        RewriteFlag::Next => continue,
+                        RewriteFlag::Redirect => continue,
+                    }
+                }
+                if let Some(q) = &query {
+                    if !new_path.contains('?') {
+                        new_path.push('?');
+                        new_path.push_str(q);
+                    }
+                }
+                if let Ok(parsed) = new_path.parse::<hyper::Uri>() {
                     *req.uri_mut() = parsed;
                 }
                 match rule.flag {
-                    RewriteFlag::Last => return Ok(None), // stop rules, continue chain
+                    RewriteFlag::Last => return Ok(None),
                     RewriteFlag::Redirect => {
                         return Ok(Some(
                             Response::builder()
                                 .status(StatusCode::MOVED_PERMANENTLY)
-                                .header("location", &new_uri)
+                                .header("location", &new_path)
                                 .body(Full::new(Bytes::new()))
                                 .unwrap(),
                         ));
@@ -527,6 +652,37 @@ impl Middleware for RewriteMiddleware {
             }
         }
         Ok(None)
+    }
+}
+
+impl RewriteMiddleware {
+    pub fn apply_path(&self, uri: &str, headers: &[(String, String)], root: &str) -> Option<String> {
+        let path = uri.split('?').next().unwrap_or(uri).to_string();
+        let query = uri.split_once('?').map(|(_, q)| q.to_string());
+        for rule in self.rules.iter() {
+            if !rule.conds.iter().all(|c| c.matches(&path, headers, root)) {
+                continue;
+            }
+            if rule.pattern.is_match(&path) {
+                let mut new_path = rule.pattern.replace_all(&path, &rule.replacement).to_string();
+                if new_path == "-" {
+                    if matches!(rule.flag, RewriteFlag::Last) { return None; }
+                    continue;
+                }
+                if let Some(q) = &query {
+                    if !new_path.contains('?') { new_path.push('?'); new_path.push_str(q); }
+                }
+                return Some(new_path);
+            }
+        }
+        None
+    }
+
+    pub fn from_root_htaccess(root: &str) -> Option<Self> {
+        let mut dir = std::path::PathBuf::from(root);
+        let path = dir.join(".htaccess");
+        let content = std::fs::read_to_string(path).ok()?;
+        Self::from_htaccess_with_base(&content, "/").ok()
     }
 }
 
