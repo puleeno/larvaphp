@@ -36,6 +36,30 @@ static HOOKS: once_cell::sync::Lazy<Mutex<Vec<LuaHook>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(Vec::new()));
 
 #[cfg(feature = "lua")]
+static DB_PROVIDER: once_cell::sync::Lazy<Mutex<Option<std::sync::Arc<dyn larva_php_panel::DbProvider>>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(None));
+
+#[cfg(feature = "lua")]
+static MENUS: once_cell::sync::Lazy<Mutex<Vec<(String,String)>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(Vec::new()));
+
+#[cfg(feature = "lua")]
+pub fn menus() -> Vec<(String,String)> { MENUS.lock().unwrap().clone() }
+
+#[cfg(feature = "lua")]
+pub fn register_menu(label: String, path: String) { MENUS.lock().unwrap().push((label,path)); }
+
+#[cfg(feature = "lua")]
+pub fn set_db_provider(p: std::sync::Arc<dyn larva_php_panel::DbProvider>) {
+    *DB_PROVIDER.lock().unwrap() = Some(p);
+}
+
+#[cfg(feature = "lua")]
+fn db_provider() -> Option<std::sync::Arc<dyn larva_php_panel::DbProvider>> {
+    DB_PROVIDER.lock().unwrap().clone()
+}
+
+#[cfg(feature = "lua")]
 pub fn routes() -> Vec<LuaRoute> { ROUTES.lock().unwrap().clone() }
 
 #[cfg(feature = "lua")]
@@ -94,6 +118,59 @@ pub fn load_lua_module(path: &str) -> Result<(), String> {
     let template = lua.create_table().map_err(|e| e.to_string())?;
     template.set("render", tpl).map_err(|e| e.to_string())?;
     larva.set("template", template).map_err(|e| e.to_string())?;
+
+    // DB access (via provider)
+    let db = lua.create_table().map_err(|e| e.to_string())?;
+    let q = lua.create_function(|_, sql: String| {
+        if let Some(dp) = db_provider() {
+            dp.query(&sql).map_err(mlua::Error::external)
+        } else {
+            Err(mlua::Error::external("no db provider"))
+        }
+    }).map_err(|e| e.to_string())?;
+    let ex = lua.create_function(|_, sql: String| {
+        if let Some(dp) = db_provider() {
+            dp.execute(&sql).map_err(mlua::Error::external)
+        } else {
+            Err(mlua::Error::external("no db provider"))
+        }
+    }).map_err(|e| e.to_string())?;
+    db.set("query", q).map_err(|e| e.to_string())?;
+    db.set("execute", ex).map_err(|e| e.to_string())?;
+    larva.set("db", db.clone()).map_err(|e| e.to_string())?;
+    larva.set("sql", db).map_err(|e| e.to_string())?;
+
+    let pm = lua.create_function(|_, (label, path): (String, String)| {
+        register_menu(label, path);
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    let panel = lua.create_table().map_err(|e| e.to_string())?;
+    panel.set("menu", pm).map_err(|e| e.to_string())?;
+    larva.set("panel", panel).map_err(|e| e.to_string())?;
+
+    // Settings framework
+    let settings = lua.create_table().map_err(|e| e.to_string())?;
+    let get_fn = lua.create_function(|_, key: String| {
+        if let Some(dp) = db_provider() {
+            let sql = format!("SELECT value FROM module_settings WHERE key = '{}' LIMIT 1", key.replace("'","''"));
+            if let Ok(rows) = dp.query(&sql) {
+                if let Some(r) = rows.first() {
+                    return Ok(r.get("value").cloned().unwrap_or_default());
+                }
+            }
+        }
+        Ok(String::new())
+    }).map_err(|e| e.to_string())?;
+    let set_fn = lua.create_function(|_, (key, value): (String, String)| {
+        if let Some(dp) = db_provider() {
+            let sql = format!("INSERT INTO module_settings (module,key,value) VALUES ('module','{}','{}') ON CONFLICT(module,key) DO UPDATE SET value=excluded.value", key.replace("'","''"), value.replace("'","''"));
+            let _ = dp.execute(&sql);
+        }
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    settings.set("get", get_fn).map_err(|e| e.to_string())?;
+    settings.set("set", set_fn).map_err(|e| e.to_string())?;
+    larva.set("settings", settings).map_err(|e| e.to_string())?;
 
     lua.globals().set("larva", larva).map_err(|e| e.to_string())?;
     // Support loading a directory of .lua files

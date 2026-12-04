@@ -27,6 +27,10 @@ pub struct PanelState {
     pub reloader: Option<std::sync::Arc<dyn crate::VHostReloader>>,
     /// Optional worker status provider.
     pub worker_provider: Option<std::sync::Arc<dyn crate::WorkerProvider>>,
+    /// Optional database provider for modules.
+    pub db_provider: Option<std::sync::Arc<dyn crate::DbProvider>>,
+    /// Optional module menu provider.
+    pub menu_provider: Option<std::sync::Arc<dyn crate::ModuleMenuProvider>>,
 }
 
 /// Query params for file listing.
@@ -37,8 +41,8 @@ pub struct FileQuery {
 }
 
 impl PanelState {
-    pub fn new(db: PanelDb, reloader: Option<std::sync::Arc<dyn crate::VHostReloader>>, worker_provider: Option<std::sync::Arc<dyn crate::WorkerProvider>>) -> Self {
-        Self { db, reloader, worker_provider }
+    pub fn new(db: PanelDb, reloader: Option<std::sync::Arc<dyn crate::VHostReloader>>, worker_provider: Option<std::sync::Arc<dyn crate::WorkerProvider>>, db_provider: Option<std::sync::Arc<dyn crate::DbProvider>>, menu_provider: Option<std::sync::Arc<dyn crate::ModuleMenuProvider>>) -> Self {
+        Self { db, reloader, worker_provider, db_provider, menu_provider }
     }
 
     /// Rebuild the live vhost routing table from the current website list.
@@ -115,6 +119,10 @@ impl PanelState {
             .route("/api/settings", get(list_settings).put(update_setting))
             .route("/api/listeners", get(list_listeners).post(create_listener))
             .route("/api/listeners/{id}", delete(delete_listener))
+            .route("/api/modules/menus", get(list_module_menus))
+            .route("/api/shorten-links", get(list_shorten_links).post(create_shorten_link))
+            .route("/api/shorten-links/{code}", delete(delete_shorten_link))
+            .route("/api/settings/all", get(list_all_settings).put(save_setting))
             .route("/api/server/reload", post(reload_server))            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
@@ -849,6 +857,83 @@ async fn auth_middleware(
     next.run(req).await
 }
 
-async fn spa_fallback() -> Html<String> {
-    Html(crate::html::panel_html())
+async fn spa_fallback() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    ([
+        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0"),
+        (header::PRAGMA, "no-cache"),
+        (header::EXPIRES, "0"),
+    ], Html(crate::html::panel_html())).into_response()
+}
+
+async fn list_module_menus(State(state): State<PanelState>) -> Json<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    if let Some(mp) = &state.menu_provider {
+        for (label, path) in mp.menus() {
+            out.push(serde_json::json!({"label": label, "path": path}));
+        }
+    }
+    Json(out)
+}
+
+
+
+async fn create_shorten_link(State(state): State<PanelState>, Json(body): Json<serde_json::Value>) -> StatusCode {
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if url.is_empty() { return StatusCode::BAD_REQUEST; }
+    let conn = state.db.inner.lock().unwrap();
+    let _ = conn.execute_batch("CREATE TABLE IF NOT EXISTS shorten_links (code TEXT PRIMARY KEY, url TEXT NOT NULL, clicks INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))") ;
+    // generate code
+    let code = uuid::Uuid::new_v4().to_string().replace("-", "").chars().take(8).collect::<String>();
+    let _ = conn.execute("INSERT INTO shorten_links (code, url) VALUES (?1, ?2)", rusqlite::params![code, url]);
+    StatusCode::CREATED
+}
+
+async fn list_shorten_links(State(state): State<PanelState>) -> Json<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    let conn = state.db.inner.lock().unwrap();
+    let mut stmt = match conn.prepare("SELECT code, url, clicks, created_at FROM shorten_links ORDER BY created_at DESC") {
+        Ok(s) => s,
+        Err(_) => return Json(out),
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok(serde_json::json!({
+            "code": r.get::<_, String>(0).unwrap_or_default(),
+            "url": r.get::<_, String>(1).unwrap_or_default(),
+            "clicks": r.get::<_, i64>(2).unwrap_or(0),
+            "created_at": r.get::<_, String>(3).unwrap_or_default(),
+        }))
+    });
+    if let Ok(rows) = rows {
+        for row in rows.flatten() { out.push(row); }
+    }
+    Json(out)
+}
+
+async fn delete_shorten_link(State(state): State<PanelState>, Path(code): Path<String>) -> StatusCode {
+    let conn = state.db.inner.lock().unwrap();
+    let _ = conn.execute("DELETE FROM shorten_links WHERE code = ?1", rusqlite::params![code]);
+    StatusCode::NO_CONTENT
+}
+
+
+async fn list_all_settings(State(state): State<PanelState>) -> Json<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    let conn = state.db.inner.lock().unwrap();
+    let _ = conn.execute_batch("CREATE TABLE IF NOT EXISTS module_settings (module TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(module,key))");
+    let mut stmt = match conn.prepare("SELECT module, key, value FROM module_settings") { Ok(s)=>s, Err(_)=>return Json(out) };
+    let rows = stmt.query_map([], |r| Ok(serde_json::json!({"module":r.get::<_,String>(0).unwrap_or_default(),"key":r.get::<_,String>(1).unwrap_or_default(),"value":r.get::<_,String>(2).unwrap_or_default()})));
+    if let Ok(rows)=rows { for r in rows.flatten() { out.push(r); } }
+    Json(out)
+}
+
+async fn save_setting(State(state): State<PanelState>, Json(body): Json<serde_json::Value>) -> StatusCode {
+    let module = body.get("module").and_then(|v|v.as_str()).unwrap_or("core");
+    let key = body.get("key").and_then(|v|v.as_str()).unwrap_or("");
+    let value = body.get("value").and_then(|v|v.as_str()).unwrap_or("");
+    if key.is_empty() { return StatusCode::BAD_REQUEST; }
+    let conn = state.db.inner.lock().unwrap();
+    let _ = conn.execute_batch("CREATE TABLE IF NOT EXISTS module_settings (module TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(module,key))");
+    let _ = conn.execute("INSERT INTO module_settings (module,key,value) VALUES (?1,?2,?3) ON CONFLICT(module,key) DO UPDATE SET value=excluded.value", rusqlite::params![module,key,value]);
+    StatusCode::NO_CONTENT
 }
