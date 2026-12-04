@@ -857,8 +857,13 @@ async fn auth_middleware(
     next.run(req).await
 }
 
-async fn spa_fallback() -> Html<String> {
-    Html(crate::html::panel_html())
+async fn spa_fallback() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    ([
+        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, max-age=0"),
+        (header::PRAGMA, "no-cache"),
+        (header::EXPIRES, "0"),
+    ], Html(crate::html::panel_html())).into_response()
 }
 
 async fn list_module_menus(State(state): State<PanelState>) -> Json<Vec<serde_json::Value>> {

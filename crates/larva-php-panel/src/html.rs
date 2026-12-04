@@ -1028,12 +1028,23 @@ pub fn panel_html() -> String {
                 <div class="card">
                     <div class="card-header"><h3 class="card-title">Shortened URLs</h3></div>
                     <table class="data-table">
-                        <thead><tr><th>Code</th><th>URL</th><th>Clicks</th></tr></thead>
+                        <thead><tr><th>Code</th><th>URL</th><th>Clicks</th><th>Actions</th></tr></thead>
                         <tbody>
                             <template x-for="l in shortenLinks" :key="l.code">
-                                <tr><td x-text="l.code"></td><td x-text="l.url"></td><td x-text="l.clicks"></td></tr>
+                                <tr>
+                                    <td class="font-mono" x-text="l.code"></td>
+                                    <td class="truncate max-w-xs" x-text="l.url"></td>
+                                    <td class="font-mono" x-text="l.clicks"></td>
+                                    <td>
+                                        <div class="flex gap-1">
+                                            <button @click="copyShortUrl(l.code)" class="btn-text text-sm" title="Copy short URL"><i class="fa fa-copy"></i></button>
+                                            <button @click="openShortUrl(l.code)" class="btn-text text-sm" title="Open"><i class="fa fa-external-link-alt"></i></button>
+                                            <button @click="deleteShorten(l.code)" class="btn-text btn-danger-text text-sm" title="Delete"><i class="fa fa-trash"></i></button>
+                                        </div>
+                                    </td>
+                                </tr>
                             </template>
-                            <tr x-show="shortenLinks.length===0"><td colspan="3" class="text-center text-slate-400">No links</td></tr>
+                            <tr x-show="shortenLinks.length===0"><td colspan="4" class="text-center text-slate-400">No links</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -1555,14 +1566,19 @@ pub fn panel_html() -> String {
                     if (!this.authToken) { this.showLogin = true; return; }
                     try { await this.api('/auth/me'); } catch (e) { this.authToken=''; localStorage.removeItem('larva_token'); this.showLogin=true; return; }
                     await this.refreshAll();
+                    this.loadPage(this.currentPage);
                     setInterval(() => this.fetchStats(), 15000);
-                    window.addEventListener('hashchange', () => { const h=(location.hash||'').replace('#/',''); if(h) this.currentPage=h; });
+                    window.addEventListener('hashchange', () => { const h=(location.hash||'').replace('#/',''); if(h) { this.currentPage=h; this.loadPage(h); } });
                 },
 
                 navigate(page) {
                     this.currentPage = page;
                     location.hash = '#/'+page;
                     this.sidebarOpen = false;
+                    this.loadPage(page);
+                },
+
+                loadPage(page) {
                     if (page === 'websites') this.fetchWebsites();
                     else if (page === 'ssl') this.fetchSsl();
                     else if (page === 'workers') this.fetchWorkers();
@@ -1582,11 +1598,12 @@ pub fn panel_html() -> String {
                     if (this.authToken) opts.headers['Authorization'] = 'Bearer ' + this.authToken;
                     if (body) opts.body = JSON.stringify(body);
                     const res = await fetch('/api' + path, opts);
-                    const data = await res.json();
-                    if (!res.ok || data.success === false) {
-                        throw new Error(data.error || 'Request failed');
+                    let data = null;
+                    try { data = await res.json(); } catch (e) { data = {}; }
+                    if (!res.ok || (data && data.success === false)) {
+                        throw new Error((data && data.error) || 'Request failed');
                     }
-                    return data;
+                    return data || {};
                 },
 
                 showAlert(msg, type = 'info') {
@@ -1686,7 +1703,7 @@ pub fn panel_html() -> String {
                 async fetchShorten() {
                     try {
                         const res = await this.api('/shorten-links');
-                        this.shortenLinks = res.data || [];
+                        this.shortenLinks = res.data || (Array.isArray(res) ? res : []);
                     } catch (e) { console.warn(e); }
                 },
                 async createShorten() {
@@ -1694,6 +1711,22 @@ pub fn panel_html() -> String {
                     await this.api('/shorten-links','POST',{url:this.shortenUrl});
                     this.shortenUrl='';
                     await this.fetchShorten();
+                },
+                async deleteShorten(code) {
+                    if (!confirm('Delete this short link?')) return;
+                    try {
+                        await this.api('/shorten-links/' + code, 'DELETE');
+                        this.showAlert('Short link deleted', 'success');
+                        await this.fetchShorten();
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+                copyShortUrl(code) {
+                    const url = window.location.origin + '/' + code;
+                    navigator.clipboard.writeText(url);
+                    this.showAlert('Copied: ' + url, 'success');
+                },
+                openShortUrl(code) {
+                    window.open('/' + code, '_blank');
                 },
 
                 async fetchUsers() {
