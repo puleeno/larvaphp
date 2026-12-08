@@ -1648,6 +1648,7 @@ pub fn panel_html() -> String {
                 workers: [],
                 shortenLinks: [],
                 shortenUrl: '',
+                selectedShortCode: null,
                 files: [],
                 breadcrumbs: [],
                 selectedFiles: [],
@@ -1872,6 +1873,7 @@ pub fn panel_html() -> String {
                     this.showAlert('Copied: ' + url, 'success');
                 },
                 openShortUrl(code) {
+                    this.selectedShortCode = code;
                     window.open('/' + code, '_blank');
                 },
 
