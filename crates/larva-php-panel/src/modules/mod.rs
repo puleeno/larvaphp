@@ -8,3 +8,4 @@ pub mod installer;
 pub mod build;
 pub mod connect;
 pub mod community;
+pub mod file_manager;

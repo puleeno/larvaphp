@@ -13,8 +13,10 @@ pub fn panel_html() -> String {
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cdefs%3E%3Cmask id='a'%3E%3Crect width='256' height='256' fill='%23fff'/%3E%3Cpolygon points='82,164 118,124 130,124 94,164' fill='%23000'/%3E%3Cpolygon points='103,168 139,128 151,128 115,168' fill='%23000'/%3E%3C/mask%3E%3Cmask id='b'%3E%3Crect width='256' height='256' fill='%23fff'/%3E%3Ccircle cx='176' cy='122' r='5.5' fill='%23000'/%3E%3C/mask%3E%3C/defs%3E%3Cg transform='translate(-10 4)'%3E%3Cpath d='M92 56C96 36 110 28 128 29' stroke='%23F59E0B' stroke-width='9.5' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='134' cy='29' r='9.5' fill='%23F59E0B'/%3E%3Cpath mask='url(%23a)' fill='%23F59E0B' d='M68 122V90c0-24 14-36 30-36s26 14 26 36v24c0 12 10 18 24 18-6 20-30 32-54 28-18-4-26-20-26-38Z'/%3E%3Crect x='81' y='76' width='11' height='22' rx='5.5' fill='%230F172A'/%3E%3Crect x='100' y='76' width='11' height='22' rx='5.5' fill='%230F172A'/%3E%3Cpath mask='url(%23b)' fill='%236D5DF6' d='M56 124c2 24 16 46 46 48 30 2 48-16 54-38-14-8-20-22-18-36 6-12 24-14 40-4 14 9 20 28 18 48 2 10 10 12 14 0 2-7 8-10 14-8 5 2 6 10 3 19-7 19-27 25-53 17v34c0 8-6 12-14 12h-22c-8 0-12-4-12-12v-10c0-10-26-10-26 0v10c0 8-5 12-13 12H66c-8 0-14-6-14-16v-54c0-10 1-18 4-22Z'/%3E%3C/g%3E%3C/svg%3E">
     <script src="https://cdn.tailwindcss.com"></script>
     <script defer src="https://unpkg.com/alpinejs@3.x/dist/cdn.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.24.1/ace.js" type="text/javascript" charset="utf-8"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/ace/1.24.1/theme-monokai.min.css">
     <style>
         :root {
             --ad-primary: #1677ff;
@@ -1028,23 +1030,25 @@ pub fn panel_html() -> String {
                 <div class="card">
                     <div class="card-header"><h3 class="card-title">Shortened URLs</h3></div>
                     <table class="data-table">
-                        <thead><tr><th>Code</th><th>URL</th><th>Clicks</th><th>Actions</th></tr></thead>
+                        <thead><tr><th>Code</th><th>Short URL</th><th>Source URL</th><th>Created</th><th>Clicks</th><th>Actions</th></tr></thead>
                         <tbody>
                             <template x-for="l in shortenLinks" :key="l.code">
-                                <tr>
-                                    <td class="font-mono" x-text="l.code"></td>
-                                    <td class="truncate max-w-xs" x-text="l.url"></td>
-                                    <td class="font-mono" x-text="l.clicks"></td>
+                                <tr @dblclick="openShortUrl(l.code)" :class="{ 'bg-indigo-50': l.code === selectedShortCode }">
+                                    <td class="font-mono text-indigo-600 font-semibold" x-text="l.code"></td>
+                                    <td class="font-mono text-xs text-slate-500 truncate max-w-sm" x-text="window.location.origin + '/' + l.code"></td>
+                                    <td class="truncate max-w-sm" x-text="l.url"></td>
+                                    <td class="font-mono text-xs text-slate-500" x-text="l.created_at"></td>
+                                    <td class="font-mono text-xs text-slate-500" x-text="l.clicks"></td>
                                     <td>
                                         <div class="flex gap-1">
-                                            <button @click="copyShortUrl(l.code)" class="btn-text text-sm" title="Copy short URL"><i class="fa fa-copy"></i></button>
-                                            <button @click="openShortUrl(l.code)" class="btn-text text-sm" title="Open"><i class="fa fa-external-link-alt"></i></button>
-                                            <button @click="deleteShorten(l.code)" class="btn-text btn-danger-text text-sm" title="Delete"><i class="fa fa-trash"></i></button>
+                                            <button @click.stop="copyShortUrl(l.code)" class="btn-text text-sm" title="Copy short URL"><i class="fa fa-copy"></i></button>
+                                            <button @click.stop="openShortUrl(l.code)" class="btn-text text-sm" title="Open"><i class="fa fa-external-link-alt"></i></button>
+                                            <button @click.stop="deleteShorten(l.code)" class="btn-text btn-danger-text text-sm" title="Delete"><i class="fa fa-trash"></i></button>
                                         </div>
                                     </td>
                                 </tr>
                             </template>
-                            <tr x-show="shortenLinks.length===0"><td colspan="4" class="text-center text-slate-400">No links</td></tr>
+                            <tr x-show="shortenLinks.length===0"><td colspan="6" class="text-center text-slate-400">No links</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -1111,54 +1115,177 @@ pub fn panel_html() -> String {
                  x-transition:enter-end="opacity-100 translate-y-0"
                  class="space-y-5">
                 <div class="fancy-card p-5">
-                    <div class="flex gap-2.5 mb-3">
-                        <select class="input-default" @change="fileDir=$event.target.value; listFiles()">
-                            <option value="">Select website root...</option>
-                            <template x-for="w in websites" :key="w.id">
-                                <option :value="w.document_root" x-text="w.domain + ' (' + w.document_root + ')'"></option>
+                    <!-- Toolbar -->
+                    <div class="flex flex-wrap items-center gap-3 mb-4">
+                        <div class="flex items-center gap-2 flex-1 min-w-[300px]">
+                            <select class="input-default" @change="fileDir=$event.target.value; listFiles()" style="min-width: 200px;">
+                                <option value="">Select website root...</option>
+                                <template x-for="w in websites" :key="w.id">
+                                    <option :value="w.document_root" x-text="w.domain + ' (' + w.document_root + ')'"></option>
+                                </template>
+                            </select>
+                            <input type="text" class="input-default flex-1 font-mono text-sm" placeholder="Current directory" x-model="fileDir" @keydown.enter="listFiles()">
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button @click="listFiles()" class="btn-default text-sm inline-flex items-center gap-1.5" title="Refresh"><i class="fa fa-sync"></i> <span class="hidden sm:inline">Refresh</span></button>
+                            <button @click="goUp()" class="btn-default text-sm inline-flex items-center gap-1.5" title="Up one level"><i class="fa fa-level-up-alt"></i> <span class="hidden sm:inline">Up</span></button>
+                            <button @click="showNewFileModal = true" class="btn-default text-sm inline-flex items-center gap-1.5"><i class="fa fa-file"></i> <span class="hidden sm:inline">New File</span></button>
+                            <button @click="showNewFolderModal = true" class="btn-default text-sm inline-flex items-center gap-1.5"><i class="fa fa-folder"></i> <span class="hidden sm:inline">New Folder</span></button>
+                            <label class="btn-default text-sm inline-flex items-center gap-1.5 cursor-pointer" title="Upload files">
+                                <i class="fa fa-upload"></i> <span class="hidden sm:inline">Upload</span>
+                                <input type="file" multiple class="hidden" @change="uploadFiles($event)">
+                            </label>
+                        </div>
+                    </div>
+                    
+                    <!-- Path breadcrumb -->
+                    <div class="mb-4">
+                        <nav class="flex items-center gap-1 text-sm text-slate-600 flex-wrap" aria-label="Breadcrumb">
+                            <template x-for="(part, idx) in breadcrumbs" :key="idx">
+                                <button @click="navigateToCrumb(idx)" class="px-2 py-1 rounded hover:bg-slate-100 font-mono" x-text="part.name"></button>
+                                <span x-show="idx < breadcrumbs.length - 1" class="text-slate-300">/</span>
                             </template>
-                        </select>
+                        </nav>
                     </div>
-                    <div class="flex flex-wrap gap-2 mb-3 pb-3 border-b border-slate-200">
-                        <button class="btn-text text-sm" @click="listFiles()"><i class="fa fa-sync"></i> Reload</button>
-                        <button class="btn-text text-sm" @click="fileDir = fileDir.split('/').slice(0,-1).join('/') || '/' ; listFiles()"><i class="fa fa-level-up-alt"></i> Up</button>
-                        <button class="btn-text text-sm" @click="const n=prompt('New file name:'); if(n){fileDir=fileDir+'/'+n; listFiles();}"><i class="fa fa-file"></i> New File</button>
-                        <button class="btn-text text-sm" @click="const n=prompt('New folder name:'); if(n){fileDir=fileDir+'/'+n; listFiles();}"><i class="fa fa-folder"></i> New Folder</button>
-                    </div>
-                    <div class="flex gap-2.5 mb-5">
-                        <input type="text" class="input-default flex-1 font-mono text-sm" placeholder="Current directory" x-model="fileDir" @keydown.enter="listFiles()">
-                        <button @click="listFiles()" class="btn-primary px-5 inline-flex items-center gap-2">
-                            <i class="fa fa-search"></i> Browse
-                        </button>
-                    </div>
+                    
+                    <!-- File table -->
                     <div class="table-wrapper border border-slate-200 rounded-lg overflow-hidden">
-                        <table>
-                            <thead>
-                                <tr><th>Name</th><th>Type</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
+                        <table class="w-full">
+                            <thead class="bg-slate-50">
+                                <tr>
+                                    <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase w-10"><input type="checkbox" @click="toggleSelectAll()"></th>
+                                    <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase">Name</th>
+                                    <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase hidden md:table-cell">Size</th>
+                                    <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase hidden lg:table-cell">Modified</th>
+                                    <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase hidden xl:table-cell">Permissions</th>
+                                    <th class="px-4 py-3 text-left text-xs font-semibold text-slate-500 uppercase w-40">Actions</th>
+                                </tr>
                             </thead>
                             <tbody>
-                                <template x-for="file in files" :key="file.name">
-                                    <tr>
-                                        <td class="font-mono text-sm text-slate-900">
-                                            <i class="fa mr-2 text-indigo-500" :class="file.type === 'dir' ? 'fa-folder' : 'fa-file-code'"></i>
+                                <template x-for="file in files" :key="file.path">
+                                    <tr :class="{ 'bg-blue-50': selectedFiles.includes(file.path) }" @dblclick="handleDblClick(file)">
+                                        <td class="px-4 py-2"><input type="checkbox" :value="file.path" @click.stop="toggleSelect(file.path)"></td>
+                                        <td class="px-4 py-2 font-mono text-sm text-slate-900 flex items-center gap-2">
+                                            <i class="fa" :class="file.type_ === 'dir' ? 'fa-folder text-amber-500' : 'fa-file-code text-indigo-500'"></i>
                                             <span x-text="file.name"></span>
                                         </td>
-                                        <td class="font-mono text-xs text-slate-500" x-text="file.type"></td>
-                                        <td class="font-mono text-xs" x-text="file.size"></td>
-                                        <td class="font-mono text-xs text-slate-500" x-text="file.modified || '--'"></td>
-                                        <td>
-                                            <button @click="inspectFile(file.path)" class="btn-text text-sm" title="Inspect"><i class="fa fa-edit"></i></button>
+                                        <td class="px-4 py-2 font-mono text-xs text-slate-500 hidden md:table-cell" x-text="file.size"></td>
+                                        <td class="px-4 py-2 font-mono text-xs text-slate-500 hidden lg:table-cell" x-text="file.modified"></td>
+                                        <td class="px-4 py-2 font-mono text-xs text-slate-500 hidden xl:table-cell" x-text="file.permissions"></td>
+                                        <td class="px-4 py-2">
+                                            <div class="flex items-center gap-1">
+                                                <template x-if="file.type_ === 'dir'">
+                                                    <button @click.stop="navigateToDir(file.path)" class="btn-text text-sm p-1.5" title="Open"><i class="fa fa-folder-open"></i></button>
+                                                </template>
+                                                <template x-if="file.type_ === 'file'">
+                                                    <button @click.stop="editFile(file.path)" class="btn-text text-sm p-1.5" title="Edit"><i class="fa fa-edit"></i></button>
+                                                    <button @click.stop="downloadFile(file.path)" class="btn-text text-sm p-1.5" title="Download"><i class="fa fa-download"></i></button>
+                                                </template>
+                                                <button @click.stop="showRenameModal(file)" class="btn-text text-sm p-1.5" title="Rename"><i class="fa fa-pen"></i></button>
+                                                <button @click.stop="showCopyModal(file)" class="btn-text text-sm p-1.5" title="Copy"><i class="fa fa-copy"></i></button>
+                                                <button @click.stop="deleteFile(file.path)" class="btn-text btn-danger-text text-sm p-1.5" title="Delete"><i class="fa fa-trash"></i></button>
+                                            </div>
                                         </td>
                                     </tr>
                                 </template>
                                 <tr x-show="files.length === 0">
-                                    <td colspan="5" class="text-center py-14 text-slate-400">
+                                    <td colspan="6" class="text-center py-14 text-slate-400">
                                         <i class="fa fa-folder-open text-3xl mb-2 block opacity-40"></i>
-                                        No files found. Click <strong>Browse</strong> to load directory.
+                                        No files found. Click <strong>Browse</strong> or select a website root.
                                     </td>
                                 </tr>
                             </tbody>
                         </table>
+                    </div>
+                    
+                    <!-- Status bar -->
+                    <div class="mt-3 flex items-center justify-between text-sm text-slate-500">
+                        <span x-text="`${files.filter(f => f.type_ === 'dir').length} folders, ${files.filter(f => f.type_ === 'file').length} files`"></span>
+                        <span x-show="selectedFiles.length > 0" class="text-indigo-600 font-medium" x-text="`${selectedFiles.length} selected`"></span>
+                    </div>
+                </div>
+                
+                <!-- Modals -->
+                <!-- New File Modal -->
+                <div x-cloak x-show="showNewFileModal" x-transition class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/50">
+                    <div class="bg-white rounded-lg p-6 w-[400px] max-w-[95vw] shadow-xl" @click.outside="showNewFileModal = false">
+                        <h3 class="text-lg font-bold mb-4">New File</h3>
+                        <div class="form-group">
+                            <label class="form-label">File Name</label>
+                            <input type="text" class="input-default" x-model="newFileName" placeholder="example.php" @keydown.enter="createNewFile()">
+                        </div>
+                        <div class="flex justify-end gap-3 mt-4">
+                            <button @click="showNewFileModal = false" class="btn-default px-4">Cancel</button>
+                            <button @click="createNewFile()" class="btn-primary px-4">Create</button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- New Folder Modal -->
+                <div x-cloak x-show="showNewFolderModal" x-transition class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/50">
+                    <div class="bg-white rounded-lg p-6 w-[400px] max-w-[95vw] shadow-xl" @click.outside="showNewFolderModal = false">
+                        <h3 class="text-lg font-bold mb-4">New Folder</h3>
+                        <div class="form-group">
+                            <label class="form-label">Folder Name</label>
+                            <input type="text" class="input-default" x-model="newFolderName" placeholder="new_folder" @keydown.enter="createNewFolder()">
+                        </div>
+                        <div class="flex justify-end gap-3 mt-4">
+                            <button @click="showNewFolderModal = false" class="btn-default px-4">Cancel</button>
+                            <button @click="createNewFolder()" class="btn-primary px-4">Create</button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Rename Modal -->
+                <div x-cloak x-show="renameModalOpen" x-transition class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/50">
+                    <div class="bg-white rounded-lg p-6 w-[400px] max-w-[95vw] shadow-xl" @click.outside="closeRenameModal()">
+                        <h3 class="text-lg font-bold mb-4">Rename</h3>
+                        <div class="form-group">
+                            <label class="form-label">New Name</label>
+                            <input type="text" class="input-default" x-model="renameNewName" placeholder="new_name" @keydown.enter="doRename()">
+                        </div>
+                        <div class="flex justify-end gap-3 mt-4">
+                            <button @click="closeRenameModal()" class="btn-default px-4">Cancel</button>
+                            <button @click="doRename()" class="btn-primary px-4">Rename</button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Copy/Move Modal -->
+                <div x-cloak x-show="copyModalOpen" x-transition class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/50">
+                    <div class="bg-white rounded-lg p-6 w-[400px] max-w-[95vw] shadow-xl" @click.outside="closeCopyModal()">
+                        <h3 class="text-lg font-bold mb-4" x-text="copyIsMove ? 'Move' : 'Copy'"></h3>
+                        <div class="form-group">
+                            <label class="form-label">Destination Path</label>
+                            <input type="text" class="input-default font-mono text-sm" x-model="copyDestPath" placeholder="/path/to/destination" @keydown.enter="doCopyMove()">
+                        </div>
+                        <div class="flex items-center gap-2 mb-4">
+                            <input type="checkbox" x-model="copyIsMove" id="copyMoveToggle">
+                            <label for="copyMoveToggle" class="text-sm text-slate-600">Move instead of copy</label>
+                        </div>
+                        <div class="flex justify-end gap-3 mt-4">
+                            <button @click="closeCopyModal()" class="btn-default px-4">Cancel</button>
+                            <button @click="doCopyMove()" class="btn-primary px-4" x-text="copyIsMove ? 'Move' : 'Copy'"></button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- File Editor Modal -->
+                <div x-cloak x-show="showEditFile" x-transition class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/50">
+                    <div class="bg-white rounded-lg w-[90vw] max-w-[1200px] h-[80vh] max-h-[800px] shadow-xl flex flex-col" @click.outside="showEditFile = false">
+                        <div class="flex items-center justify-between p-4 border-b border-slate-200">
+                            <h3 class="text-lg font-bold" x-text="'Editing: ' + editFilePath"></h3>
+                            <div class="flex items-center gap-2">
+                                <span class="text-xs text-slate-500 font-mono" x-text="editFileSize"></span>
+                                <button @click="saveEditFile()" class="btn-primary px-4 py-1.5 text-sm"><i class="fa fa-save mr-1"></i> Save</button>
+                                <button @click="showEditFile = false" class="btn-default px-4 py-1.5 text-sm">Close</button>
+                            </div>
+                        </div>
+                        <div id="ace-editor" class="flex-1 border-none bg-slate-900 text-sm font-mono"></div>
+                        <div class="p-2 border-t border-slate-200 bg-slate-50 text-xs text-slate-500 flex items-center justify-between">
+                            <span>Line <span x-text="editLineCount"></span> | Col <span x-text="editColCount"></span></span>
+                            <span>UTF-8</span>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -1491,7 +1618,7 @@ pub fn panel_html() -> String {
                 currentPage: 'dashboard',
                 showEditFile: false,
                 editFilePath: '',
-                editContent: '',
+                aceEditor: null,
                 dbOpen: false,
                 usersOpen: false,
                 systemOpen: false,
@@ -1522,6 +1649,25 @@ pub fn panel_html() -> String {
                 shortenLinks: [],
                 shortenUrl: '',
                 files: [],
+                breadcrumbs: [],
+                selectedFiles: [],
+                showNewFileModal: false,
+                newFileName: '',
+                showNewFolderModal: false,
+                newFolderName: '',
+                renameModalOpen: false,
+                renameTargetPath: '',
+                renameNewName: '',
+                copyModalOpen: false,
+                copyTargetPath: '',
+                copyDestPath: '',
+                copyIsMove: false,
+                showEditFile: false,
+                editFilePath: '',
+                editContent: '',
+                editFileSize: '',
+                editLineCount: 1,
+                editColCount: 1,
                 users: [],
                 listeners: [],
                 roles: {},
@@ -1894,23 +2040,240 @@ pub fn panel_html() -> String {
                     try {
                         const res = await this.api('/files?dir=' + encodeURIComponent(this.fileDir));
                         this.files = res.data || [];
+                        this.updateBreadcrumbs();
                     } catch (e) { this.showAlert(e.message, 'error'); }
                 },
 
-                async inspectFile(path) {
+                updateBreadcrumbs() {
+                    const parts = this.fileDir.split('/').filter(p => p);
+                    this.breadcrumbs = [{ name: '/', path: '/' }];
+                    let currentPath = '';
+                    for (const part of parts) {
+                        currentPath += '/' + part;
+                        this.breadcrumbs.push({ name: part, path: currentPath });
+                    }
+                },
+
+                navigateToCrumb(idx) {
+                    if (idx === 0) {
+                        this.fileDir = '/';
+                    } else {
+                        this.fileDir = this.breadcrumbs[idx].path;
+                    }
+                    this.listFiles();
+                },
+
+                goUp() {
+                    const parts = this.fileDir.split('/').filter(p => p);
+                    if (parts.length > 0) {
+                        parts.pop();
+                        this.fileDir = '/' + parts.join('/');
+                    } else {
+                        this.fileDir = '/';
+                    }
+                    this.listFiles();
+                },
+
+                navigateToDir(path) {
+                    this.fileDir = path;
+                    this.listFiles();
+                },
+
+                handleDblClick(file) {
+                    if (file.type_ === 'dir') {
+                        this.navigateToDir(file.path);
+                    } else {
+                        this.editFile(file.path);
+                    }
+                },
+
+                toggleSelect(path) {
+                    const idx = this.selectedFiles.indexOf(path);
+                    if (idx === -1) this.selectedFiles.push(path);
+                    else this.selectedFiles.splice(idx, 1);
+                },
+
+                toggleSelectAll() {
+                    if (this.selectedFiles.length === this.files.length) {
+                        this.selectedFiles = [];
+                    } else {
+                        this.selectedFiles = this.files.map(f => f.path);
+                    }
+                },
+
+                async createNewFile() {
+                    if (!this.newFileName) return;
+                    try {
+                        await this.api('/files/create', 'POST', { path: this.fileDir, name: this.newFileName });
+                        this.showAlert('File created', 'success');
+                        this.showNewFileModal = false;
+                        this.newFileName = '';
+                        this.listFiles();
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+
+                async createNewFolder() {
+                    if (!this.newFolderName) return;
+                    try {
+                        await this.api('/files/mkdir', 'POST', { path: this.fileDir, name: this.newFolderName });
+                        this.showAlert('Folder created', 'success');
+                        this.showNewFolderModal = false;
+                        this.newFolderName = '';
+                        this.listFiles();
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+
+                showRenameModal(file) {
+                    this.renameTargetPath = file.path;
+                    this.renameNewName = file.name;
+                    this.renameModalOpen = true;
+                },
+
+                closeRenameModal() {
+                    this.renameModalOpen = false;
+                    this.renameTargetPath = '';
+                    this.renameNewName = '';
+                },
+
+                async doRename() {
+                    if (!this.renameNewName) return;
+                    try {
+                        const dest = this.fileDir + '/' + this.renameNewName;
+                        await this.api('/files/rename', 'POST', { path: this.renameTargetPath, dest });
+                        this.showAlert('Renamed', 'success');
+                        this.closeRenameModal();
+                        this.listFiles();
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+
+                showCopyModal(file) {
+                    this.copyTargetPath = file.path;
+                    this.copyDestPath = this.fileDir + '/' + file.name;
+                    this.copyIsMove = false;
+                    this.copyModalOpen = true;
+                },
+
+                closeCopyModal() {
+                    this.copyModalOpen = false;
+                    this.copyTargetPath = '';
+                    this.copyDestPath = '';
+                    this.copyIsMove = false;
+                },
+
+                async doCopyMove() {
+                    if (!this.copyDestPath) return;
+                    try {
+                        await this.api('/files/' + (this.copyIsMove ? 'rename' : 'copy'), 'POST', { path: this.copyTargetPath, dest: this.copyDestPath });
+                        this.showAlert(this.copyIsMove ? 'Moved' : 'Copied', 'success');
+                        this.closeCopyModal();
+                        this.listFiles();
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+
+                async uploadFiles(event) {
+                    const files = event.target.files;
+                    if (!files.length) return;
+                    
+                    const formData = new FormData();
+                    formData.append('dir', this.fileDir);
+                    for (let i = 0; i < files.length; i++) {
+                        formData.append('files', files[i]);
+                    }
+                    
+                    try {
+                        const res = await fetch('/api/files/upload', {
+                            method: 'POST',
+                            headers: { 'Authorization': 'Bearer ' + this.authToken },
+                            body: formData
+                        });
+                        const data = await res.json();
+                        if (data.success) {
+                            this.showAlert(`Uploaded ${data.data.uploaded} file(s)`, 'success');
+                            this.listFiles();
+                        } else {
+                            this.showAlert(data.error || 'Upload failed', 'error');
+                        }
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                    event.target.value = '';
+                },
+
+                async downloadFile(path) {
+                    window.open('/api/files/download?path=' + encodeURIComponent(path), '_blank');
+                },
+
+                async deleteFile(path) {
+                    if (!confirm('Delete this file?')) return;
+                    try {
+                        await this.api('/files/delete?path=' + encodeURIComponent(path), 'DELETE');
+                        this.showAlert('Deleted', 'success');
+                        this.listFiles();
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+
+                async editFile(path) {
                     try {
                         const res = await this.api('/files/content?path=' + encodeURIComponent(path));
                         this.editFilePath = path;
-                        this.editContent = res.data || '';
+                        const content = res.data || '';
+                        this.editFileSize = this.formatBytes(new Blob([content]).size);
+
+                        if (!this.aceEditor) {
+                            this.aceEditor = ace.edit("ace-editor");
+                            this.aceEditor.setTheme("ace/theme/monokai");
+                            this.aceEditor.session.setUseWrapMode(true);
+                            this.aceEditor.setShowPrintMargin(false);
+                            this.aceEditor.$blockScrolling = Infinity;
+                            this.aceEditor.on("change", () => {
+                                this.updateEditorStats();
+                            });
+                        }
+
+                        const ext = path.split('.').pop().toLowerCase();
+                        const modeMap = {
+                            'php': 'php', 'html': 'html', 'css': 'css', 'js': 'javascript',
+                            'json': 'json', 'xml': 'xml', 'yaml': 'yaml', 'yml': 'yaml',
+                            'md': 'markdown', 'sql': 'sql', 'sh': 'sh', 'py': 'python',
+                            'lua': 'lua', 'c': 'c_cpp', 'cpp': 'c_cpp', 'h': 'c_cpp',
+                            'cs': 'csharp', 'java': 'java', 'rb': 'ruby', 'go': 'go',
+                            'rs': 'rust', 'ts': 'typescript', 'ini': 'ini', 'log': 'text',
+                            'txt': 'text', 'bat': 'batch', 'vue': 'html'
+                        };
+                        const mode = modeMap[ext] || 'text';
+                        this.aceEditor.session.setMode("ace/mode/" + mode);
+                        this.aceEditor.setValue(content, 1);
+                        this.aceEditor.clearSelection();
+                        this.updateEditorStats();
+
                         this.showEditFile = true;
+                        setTimeout(() => this.aceEditor.resize(), 100);
                     } catch (e) { this.showAlert(e.message, 'error'); }
                 },
+
+                updateEditorStats() {
+                    if (!this.aceEditor) return;
+                    const cursor = this.aceEditor.getCursorPosition();
+                    const doc = this.aceEditor.session.getDocument();
+                    const totalLines = doc.getLength();
+                    this.editLineCount = totalLines;
+                    this.editColCount = cursor.column + 1;
+                },
+
                 async saveEditFile() {
                     try {
-                        await this.api('/files/content','PUT',{path:this.editFilePath, content:this.editContent});
+                        const content = this.aceEditor ? this.aceEditor.getValue() : '';
+                        await this.api('/files/content','PUT',{path:this.editFilePath, content:content});
                         this.showEditFile = false;
                         this.showAlert('Saved', 'success');
+                        this.listFiles();
                     } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+
+                formatBytes(bytes) {
+                    if (bytes === 0) return '0 B';
+                    const k = 1024;
+                    const sizes = ['B', 'KB', 'MB', 'GB'];
+                    const i = Math.floor(Math.log(bytes) / Math.log(k));
+                    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
                 },
 
                 async restartWorker(id) {
@@ -1945,16 +2308,6 @@ pub fn panel_html() -> String {
             }));
         });
     </script>
-<div x-cloak x-show="showEditFile" class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/50">
-  <div class="bg-white rounded-lg p-4 w-[800px] max-w-[95vw] shadow-xl">
-    <h2 class="text-lg font-bold mb-2" x-text="'Edit: ' + editFilePath"></h2>
-    <textarea x-model="editContent" class="w-full border rounded p-2 font-mono text-sm" rows="20"></textarea>
-    <div class="flex justify-end gap-2 mt-3">
-      <button @click="showEditFile=false" class="btn-text px-4 py-2">Cancel</button>
-      <button @click="saveEditFile()" class="btn-primary px-4 py-2">Save</button>
-    </div>
-  </div>
-</div>
 </body>
 </html>"##
     .to_string()

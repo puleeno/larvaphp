@@ -13,6 +13,7 @@ use axum::{
 use tower_http::cors::CorsLayer;
 use serde::Deserialize;
 use crate::db::PanelDb;
+use crate::modules::file_manager::file_manager_routes;
 use crate::api::{
     Website, CreateWebsite, UpdateWebsite, SslCertificate, AcmeRequest,
     WorkerStatus, DashboardStats, User, CreateUser, LoginRequest, LoginResponse,
@@ -114,8 +115,7 @@ impl PanelState {
             .route("/api/users/{id}/role", axum::routing::put(update_user_role))
             .route("/api/roles", get(list_roles))
             .route("/api/roles/{role}/permissions", axum::routing::put(update_role_permissions))
-            .route("/api/files", get(list_files))
-            .route("/api/files/content", get(read_file).put(write_file))
+            .merge(file_manager_routes())
             .route("/api/settings", get(list_settings).put(update_setting))
             .route("/api/listeners", get(list_listeners).post(create_listener))
             .route("/api/listeners/{id}", delete(delete_listener))
