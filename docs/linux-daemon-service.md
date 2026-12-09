@@ -80,6 +80,10 @@ The installed layout follows the FHS:
 | Persistent data (e.g. panel DB) | `/var/larvaphp/data/` |
 | Backups | `/var/larvaphp/backups/` |
 
+See [`linux-install-layout.md`](linux-install-layout.md) for the full directory
+tree, permissions, the single-prefix (`/usr/local/larvaphp`) alternative, and
+upgrade/rollback procedures.
+
 If you do not use tmpfiles.d, create the directories manually:
 
 ```bash
