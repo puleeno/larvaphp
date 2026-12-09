@@ -58,6 +58,7 @@ larva-php/
 - **Worker mode**: Persistent PHP scripts for reduced overhead
 - **Prometheus metrics**: Built-in metrics collection
 - **Mercure support**: Real-time updates (optional feature)
+- **Reverse proxy**: Host-based routes with optional WordPress-admin login, streamed responses (SSE), and per-request isolation
 - **Caddy module**: Run as a Caddy PHP module
 
 ## Quick Start
@@ -207,6 +208,24 @@ if limiter.check("192.168.1.1") {
     // return HTTP 429
 }
 ```
+
+### Reverse Proxy
+
+Route a host to a local service, optionally behind WordPress administrator
+login:
+
+```bash
+larva-php --root /var/www/site \
+  --proxy agents.example.com=http://127.0.0.1:2095 \
+  --proxy-auth agents.example.com \
+  --proxy-auth-wp-root /var/www/site \
+  --proxy-auth-secret-file /etc/larva-php/agents-auth.secret
+```
+
+Proxied responses are streamed (including SSE), and the upstream never sees
+WordPress or LarvaPHP cookies. See
+[`docs/reverse-proxy.md`](docs/reverse-proxy.md) for the auth flow, security
+details, and HTTP/3 limitations.
 
 ## Hot Reload
 

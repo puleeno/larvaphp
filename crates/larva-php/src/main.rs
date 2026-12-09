@@ -94,6 +94,34 @@ struct Args {
     #[arg(long = "acme-renew-days", value_name = "DAYS", default_value = "30")]
     acme_renew_days: u32,
 
+    /// Reverse-proxy a host to an upstream (repeatable), e.g.
+    /// --proxy agents.example.com=http://127.0.0.1:2095
+    #[arg(long = "proxy", value_name = "DOMAIN=URL")]
+    proxy: Vec<String>,
+
+    /// Require login on a proxied host (repeatable). Credentials are checked
+    /// against the WordPress installation at --proxy-auth-wp-root.
+    #[arg(long = "proxy-auth", value_name = "DOMAIN")]
+    proxy_auth: Vec<String>,
+
+    /// WordPress document root used to validate proxy logins
+    /// (defaults to --root).
+    #[arg(long = "proxy-auth-wp-root", value_name = "DIR")]
+    proxy_auth_wp_root: Option<String>,
+
+    /// File holding the proxy session signing secret. Created with mode 0600
+    /// when missing; without it sessions expire on restart.
+    #[arg(long = "proxy-auth-secret-file", value_name = "FILE")]
+    proxy_auth_secret_file: Option<String>,
+
+    /// Proxy login session lifetime in hours.
+    #[arg(
+        long = "proxy-auth-session-hours",
+        value_name = "HOURS",
+        default_value = "12"
+    )]
+    proxy_auth_session_hours: u64,
+
     /// Show version information
     #[arg(short = 'v', long = "version")]
     version: bool,
@@ -149,6 +177,14 @@ fn print_usage(out: &mut dyn std::io::Write) {
         "  larva-php --php-ini key=value       Set a php.ini directive (repeatable)"
     );
     let _ = writeln!(out, "  larva-php --debug                   Enable debug logging");
+    let _ = writeln!(
+        out,
+        "  larva-php --proxy host=url          Proxy a host to an upstream (repeatable)"
+    );
+    let _ = writeln!(
+        out,
+        "  larva-php --proxy-auth host         Require WordPress admin login for a proxied host"
+    );
     let _ = writeln!(
         out,
         "  larva-php --completion <shell>      Generate shell completion (bash|zsh|fish|powershell)"
@@ -356,6 +392,46 @@ fn main() -> ExitCode {
             server.set_php_ini(ini);
         }
 
+        // Reverse-proxy routes (matched by Host). Optional WordPress-backed
+        // authentication uses the same document root by default.
+        #[cfg(feature = "proxy")]
+        let mut proxy_table = None;
+        #[cfg(feature = "proxy")]
+        if !args.proxy.is_empty() {
+            let proxy_options = larva_php::proxy::ProxyOptions {
+                routes: args.proxy.clone(),
+                auth_hosts: args.proxy_auth.clone(),
+                wp_root: args
+                    .proxy_auth_wp_root
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&root)),
+                secret_file: args.proxy_auth_secret_file.as_deref().map(PathBuf::from),
+                session_ttl: std::time::Duration::from_secs(
+                    args.proxy_auth_session_hours.saturating_mul(3600),
+                ),
+            };
+            match larva_php::proxy::ProxyTable::from_options(&proxy_options) {
+                Ok(table) => {
+                    if !table.is_empty() {
+                        let table = std::sync::Arc::new(table);
+                        tracing::info!("reverse proxy: {:?}", table);
+                        server.set_proxy(table.clone());
+                        proxy_table = Some(table);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Proxy configuration error: {}", e);
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "proxy"))]
+        if !args.proxy.is_empty() {
+            eprintln!("--proxy requires building with --features proxy");
+            return ExitCode::from(1);
+        }
+
         server.activate();
 
         // Optionally start the 2-layer runtime worker pool (fault-isolated PHP).
@@ -472,11 +548,16 @@ fn main() -> ExitCode {
             let h3_addr = std::net::SocketAddr::new(addr.ip(), addr.port()).to_string();
             match larva_php::http3::ensure_cert(&tls_cert, &tls_key) {
                 Ok((cert, key)) => {
+                    let mut h3_server = larva_php::server::Server::new(&root).unwrap();
+                    #[cfg(feature = "proxy")]
+                    if let Some(ref table) = proxy_table {
+                        h3_server.set_proxy(table.clone());
+                    }
                     let h3 = larva_php::http3::Http3Server::new(
                         h3_addr.clone(),
                         cert,
                         key,
-                        std::sync::Arc::new(larva_php::server::Server::new(&root).unwrap()),
+                        std::sync::Arc::new(h3_server),
                     );
                     // Only advertise HTTP/3 when the operator explicitly asked
                     // for it (`--http3`). `--lets-encrypt` implicitly starts the

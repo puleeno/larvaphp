@@ -35,6 +35,20 @@ use tracing::{error, info, Level};
 /// HTTP/3 UDP port (0 = HTTP/3 disabled). Set once at startup.
 static H3_PORT: AtomicU16 = AtomicU16::new(0);
 
+/// Body type used by the TCP connection service.
+///
+/// PHP and static-file responses are fully buffered ([`Full`]), but proxied
+/// responses must be streamed so that Server-Sent Events and large downloads
+/// do not stall waiting for the upstream connection to close. Boxing lets both
+/// share one `service_fn` return type.
+pub type HttpResponseBody =
+    http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// Adapt a buffered response to [`HttpResponseBody`].
+pub fn box_full_response(resp: Response<Full<Bytes>>) -> Response<HttpResponseBody> {
+    resp.map(|body| body.map_err(|never| match never {}).boxed())
+}
+
 /// A connection accepted by the TCP listener, optionally wrapped in TLS.
 /// This lets the request handler stay identical for plain HTTP and HTTPS.
 enum ConnectionStream {
@@ -159,6 +173,9 @@ pub struct Server {
     pub edge_cache: Arc<EdgeCache>,
     /// Optional .htaccess rewrite rules loaded from document root.
     pub htaccess: Option<Arc<crate::config::RewriteMiddleware>>,
+    /// Optional reverse-proxy routes (matched by request Host).
+    #[cfg(feature = "proxy")]
+    pub proxy: Option<Arc<crate::proxy::ProxyTable>>,
 }
 
 /// Cached file metadata (nginx open_file_cache equivalent).
@@ -334,6 +351,8 @@ impl Server {
             php_ini: HashMap::new(),
             htaccess: crate::config::RewriteMiddleware::from_root_htaccess(&abs_root).map(Arc::new),
             edge_cache: Arc::new(EdgeCache::new(&abs_root)),
+            #[cfg(feature = "proxy")]
+            proxy: None,
         })
     }
 
@@ -357,7 +376,15 @@ impl Server {
             php_ini: HashMap::new(),
             htaccess: None,
             edge_cache: Arc::new(EdgeCache::new("")),
+            #[cfg(feature = "proxy")]
+            proxy: None,
         }
+    }
+
+    /// Install reverse-proxy routes for this server (matched by Host).
+    #[cfg(feature = "proxy")]
+    pub fn set_proxy(&mut self, proxy: Arc<crate::proxy::ProxyTable>) {
+        self.proxy = Some(proxy);
     }
 
     /// Set PHP configuration overrides (applied as `-d key=value` to php-cgi).
@@ -673,6 +700,27 @@ impl Server {
         req_headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(StatusCode, Vec<(String, String)>, Vec<u8>)> {
+        // Reverse proxy: match on the request Host before WordPress handling.
+        #[cfg(feature = "proxy")]
+        if let Some(proxy) = self.proxy.as_ref() {
+            let authority = req_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            if let Some(route) = proxy.lookup(authority) {
+                return Ok(crate::proxy::handle_parts(
+                    route,
+                    proxy,
+                    method,
+                    uri,
+                    req_headers,
+                    body,
+                    "0.0.0.0",
+                ));
+            }
+        }
+
 // Serve robots.txt directly (bypass PHP/front-controller fallback).
         // This must happen BEFORE resolve_script_path (which would append .php).
         let uri_path = uri.split('?').next().unwrap_or("");
@@ -977,6 +1025,8 @@ impl Server {
             Arc::new(self.workers_with_request_matcher.read().unwrap().clone());
         let server_php_ini: Arc<HashMap<String, String>> = Arc::new(self.php_ini.clone());
         let server_edge_cache = self.edge_cache.clone();
+        #[cfg(feature = "proxy")]
+        let server_proxy = self.proxy.clone();
 
         loop {
             // Accept from either the IPv4 or IPv6 listener (whichever fires).
@@ -1011,6 +1061,8 @@ impl Server {
             let workers = server_workers.clone();
             let php_ini = server_php_ini.clone();
             let edge_cache = server_edge_cache.clone();
+            #[cfg(feature = "proxy")]
+            let proxy_table = server_proxy.clone();
 
             tokio::spawn(async move {
                 #[cfg(feature = "tls")]
@@ -1050,15 +1102,17 @@ impl Server {
                             let workers = workers.clone();
                             let php_ini = php_ini.clone();
                             let edge_cache = edge_cache.clone();
+                            #[cfg(feature = "proxy")]
+                            let proxy_table = proxy_table.clone();
                             let client_ip = peer_addr.ip().to_string();
                             async move {
                                 if !registered {
-                                    return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                        error_page_response(
+                                    return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                        box_full_response(error_page_response(
                                             StatusCode::SERVICE_UNAVAILABLE,
                                             req.method().as_str(),
                                             vec![],
-                                        ),
+                                        )),
                                     );
                                 }
 
@@ -1075,6 +1129,35 @@ impl Server {
                                 // `req` is consumed when we read the body below.
                                 let request_method = req.method().as_str().to_string();
 
+                                // Reverse proxy: match on the request Host before
+                                // any WordPress-specific handling. The proxy
+                                // module performs its own authentication gate.
+                                #[cfg(feature = "proxy")]
+                                if let Some(proxy_table) = proxy_table.as_ref() {
+                                    let authority = req
+                                        .headers()
+                                        .get("host")
+                                        .and_then(|v| v.to_str().ok())
+                                        .or_else(|| {
+                                            req.uri().authority().map(|a| a.as_str())
+                                        })
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if let Some(route) = proxy_table.lookup(&authority) {
+                                        return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                            crate::proxy::handle_tcp(
+                                                route,
+                                                proxy_table,
+                                                req,
+                                                &client_ip,
+                                                scheme == "https",
+                                                max_body_size,
+                                            )
+                                            .await,
+                                        );
+                                    }
+                                }
+
                                 // Keep every browser on one origin. WordPress'
                                 // absolute form actions point at the bare host,
                                 // while a cookie set on `www` is not sent there.
@@ -1089,14 +1172,16 @@ impl Server {
                                     if let Some(location) = authority.and_then(|a| {
                                         canonical_redirect_location(scheme, a, &uri)
                                     }) {
-                                        return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                            Response::builder()
-                                                .status(StatusCode::MOVED_PERMANENTLY)
-                                                .header("location", location)
-                                                .header("cache-control", "no-store")
-                                                .header("server", "LarvaPHP")
-                                                .body(Full::new(Bytes::new()))
-                                                .unwrap(),
+                                        return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                            box_full_response(
+                                                Response::builder()
+                                                    .status(StatusCode::MOVED_PERMANENTLY)
+                                                    .header("location", location)
+                                                    .header("cache-control", "no-store")
+                                                    .header("server", "LarvaPHP")
+                                                    .body(Full::new(Bytes::new()))
+                                                    .unwrap(),
+                                            ),
                                         );
                                     }
                                 }
@@ -1121,34 +1206,38 @@ impl Server {
             let robots_path = PathBuf::from(&root).join("robots.txt");
             if robots_path.exists() {
                 if let Ok(content) = tokio::fs::read(&robots_path).await {
-                    return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", "text/plain; charset=UTF-8")
-                            .header("content-length", content.len().to_string())
-                            .header("server", "LarvaPHP")
-                            .body(Full::new(body_for_head(
-                                req.method().as_str(),
-                                Bytes::from(content),
-                            )))
-                            .unwrap(),
+                    return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                        box_full_response(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/plain; charset=UTF-8")
+                                .header("content-length", content.len().to_string())
+                                .header("server", "LarvaPHP")
+                                .body(Full::new(body_for_head(
+                                    req.method().as_str(),
+                                    Bytes::from(content),
+                                )))
+                                .unwrap(),
+                        ),
                     );
                 }
             }
             // No robots.txt on disk — serve a permissive default
             // so WordPress doesn't try to generate one.
             let default = b"User-agent: *\nAllow: /\n";
-            return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/plain; charset=UTF-8")
-                    .header("content-length", default.len().to_string())
-                    .header("server", "LarvaPHP")
-                    .body(Full::new(body_for_head(
-                        req.method().as_str(),
-                        Bytes::from(default.to_vec()),
-                    )))
-                    .unwrap(),
+            return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                box_full_response(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/plain; charset=UTF-8")
+                        .header("content-length", default.len().to_string())
+                        .header("server", "LarvaPHP")
+                        .body(Full::new(body_for_head(
+                            req.method().as_str(),
+                            Bytes::from(default.to_vec()),
+                        )))
+                        .unwrap(),
+                ),
             );
         }
 
@@ -1174,12 +1263,12 @@ impl Server {
                         .map(|e| e.to_string_lossy() != "php")
                         .unwrap_or(false);
                     if is_static {
-                        return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                            error_page_response(
+                        return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                            box_full_response(error_page_response(
                                 StatusCode::NOT_FOUND,
                                 req.method().as_str(),
                                 vec![],
-                            ),
+                            )),
                         );
                     }
                     resolve_index_php_static(&uri, &root)
@@ -1190,10 +1279,12 @@ impl Server {
         };
 
         let Some(path) = script_path else {
-            return Ok::<Response<Full<Bytes>>, hyper::Error>(error_page_response(
-                StatusCode::NOT_FOUND,
-                req.method().as_str(),
-                vec![],
+            return Ok::<Response<HttpResponseBody>, hyper::Error>(box_full_response(
+                error_page_response(
+                    StatusCode::NOT_FOUND,
+                    req.method().as_str(),
+                    vec![],
+                ),
             ));
         };
 
@@ -1207,12 +1298,16 @@ impl Server {
                     req.headers(),
                     &uri,
                 ) {
-                    Ok(response) => Ok(response),
-                    Err(_) => Ok(error_page_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        req.method().as_str(),
-                        vec![],
-                    )),
+                    Ok(response) => Ok::<Response<HttpResponseBody>, hyper::Error>(
+                        box_full_response(response),
+                    ),
+                    Err(_) => Ok::<Response<HttpResponseBody>, hyper::Error>(
+                        box_full_response(error_page_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            req.method().as_str(),
+                            vec![],
+                        )),
+                    ),
                 };
             }
         }
@@ -1223,15 +1318,15 @@ impl Server {
                                 // hitting the limit from CSS/JS/image requests.
                                 let allowed = rate_limiter.check(&client_ip);
                                 if !allowed {
-                                    return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                        error_page_response(
+                                    return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                        box_full_response(error_page_response(
                                             StatusCode::TOO_MANY_REQUESTS,
                                             req.method().as_str(),
                                             vec![(
                                                 "retry-after".to_string(),
                                                 rate_limiter.config.window_secs.to_string(),
                                             )],
-                                        ),
+                                        )),
                                     );
                                 }
 
@@ -1359,11 +1454,11 @@ impl Server {
                                 let accepts_gzip = header_value(req.headers(), "accept-encoding")
                                     .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
                                 if let Some(page) = edge_cache.lookup(&ctx) {
-                                    return Ok(edge_cache_response(
+                                    return Ok(box_full_response(edge_cache_response(
                                         &page,
                                         ctx.request_method.as_str(),
                                         accepts_gzip,
-                                    ));
+                                    )));
                                 }
 
                                 // Read request body (drain the stream so hyper doesn't hang)
@@ -1376,12 +1471,12 @@ impl Server {
                                                 if body_bytes.len() + chunk.len()
                                                     > max_body_size as usize
                                                 {
-                                                    return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                                        error_page_response(
+                                                    return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                                        box_full_response(error_page_response(
                                                             StatusCode::PAYLOAD_TOO_LARGE,
                                                             request_method.as_str(),
                                                             vec![],
-                                                        ),
+                                                        )),
                                                     );
                                                 }
                                                 body_bytes.extend_from_slice(chunk);
@@ -1401,8 +1496,8 @@ impl Server {
                                         // directly (efficient large-file serving).
                                         if let Some(resp) = try_x_sendfile(&headers, status_code)
                                         {
-                                            return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                                resp,
+                                            return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                                box_full_response(resp),
                                             );
                                         }
 
@@ -1413,12 +1508,12 @@ impl Server {
                                                 request_method.as_str(),
                                                 headers,
                                             );
-                                            return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                                build_response(
+                                            return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                                box_full_response(build_response(
                                                     status_code,
                                                     headers,
                                                     Bytes::from(body),
-                                                ),
+                                                )),
                                             );
                                         }
                                         let headers = strip_app_error_header(headers);
@@ -1438,20 +1533,22 @@ impl Server {
                                             builder = builder.header(name, value);
                                         }
 
-                                        Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                            builder
-                                                .body(Full::new(Bytes::from(body_bytes)))
-                                                .unwrap(),
+                                        Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                            box_full_response(
+                                                builder
+                                                    .body(Full::new(Bytes::from(body_bytes)))
+                                                    .unwrap(),
+                                            ),
                                         )
                                     }
                                     Err(e) => {
                                         error!("PHP execution error: {}", e);
-                                        Ok::<Response<Full<Bytes>>, hyper::Error>(
-                                            error_page_response(
+                                        Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                            box_full_response(error_page_response(
                                                 StatusCode::INTERNAL_SERVER_ERROR,
                                                 request_method.as_str(),
                                                 vec![],
-                                            ),
+                                            )),
                                         )
                                     }
                                 }

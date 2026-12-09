@@ -48,7 +48,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -959,6 +959,44 @@ impl AcmeClient {
         }
         if self.is_near_expiry()? {
             return Ok(false);
+        }
+        // An unexpired certificate is useless if the operator added a new
+        // domain (for example a reverse-proxied subdomain). Reissue when any
+        // configured name is missing from the certificate's SANs.
+        if !self.cert_covers_domains()? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Check every configured domain against the certificate's names.
+    fn cert_covers_domains(&self) -> Result<bool> {
+        if self.config.domains.is_empty() {
+            return Ok(true);
+        }
+        let cert_path = self.config.cert_dir.join(CERT_FILENAME);
+        for domain in &self.config.domains {
+            let status = Command::new("openssl")
+                .args([
+                    "x509",
+                    "-in",
+                    cert_path.to_str().unwrap(),
+                    "-noout",
+                    "-checkhost",
+                    domain,
+                ])
+                // Suppress the per-name diagnostics; only the exit code matters.
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| Error::Acme(format!("openssl x509 -checkhost: {}", e)))?;
+            if !status.success() {
+                tracing::info!(
+                    "certificate does not cover {}; requesting a new certificate",
+                    domain
+                );
+                return Ok(false);
+            }
         }
         Ok(true)
     }

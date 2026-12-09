@@ -52,6 +52,9 @@ pub mod worker;
 #[cfg(feature = "acme")]
 pub mod acme;
 
+#[cfg(feature = "proxy")]
+pub mod proxy;
+
 #[cfg(feature = "mercure")]
 pub mod mercure;
 
