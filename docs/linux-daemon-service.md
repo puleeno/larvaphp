@@ -1,8 +1,9 @@
 # Linux Daemon Service Setup
 
-This guide installs a release build of LarvaPHP with **all features enabled**
-as a systemd service. The shipped unit uses the real embedded PHP runtime,
-HTTP/3, ACME, Mercure, hot reload and FastCGI support.
+This guide installs a release build of LarvaPHP with **all features compiled
+in** as a systemd service. The shipped unit uses the real embedded PHP runtime;
+HTTP/3 is opt-in with `--http3`, and ACME/Mercure/hot reload/FastCGI are
+available through their flags.
 
 ## 1. Requirements
 
@@ -57,14 +58,27 @@ readelf -d target/release/larva-php | grep -E 'RUNPATH|libphp'
 ## 3. Install the binary and runtime directories
 
 ```bash
-sudo install -m 0755 target/release/larva-php /usr/local/bin/larva-php
+sudo install -m 0755 target/release/larva-php /usr/bin/larva-php
 
 sudo mkdir -p /etc/larva-php
 sudo install -m 0644 deploy/systemd/larva-php.env.example \
   /etc/larva-php/larva-php.env
 
-sudo systemd-tmpfiles --create deploy/systemd/larva-php-tmpfiles.conf
+sudo install -m 0644 deploy/systemd/larva-php-tmpfiles.conf \
+  /etc/tmpfiles.d/larva-php.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/larva-php.conf
 ```
+
+The installed layout follows the FHS:
+
+| What | Where |
+| --- | --- |
+| Binary | `/usr/bin/larva-php` |
+| Instance config | `/etc/larva-php/<instance>.env` |
+| Resources (docs, assets) | `/var/larvaphp/resources/` |
+| Web UI / static root | `/var/larvaphp/www/` |
+| Persistent data (e.g. panel DB) | `/var/larvaphp/data/` |
+| Backups | `/var/larvaphp/backups/` |
 
 If you do not use tmpfiles.d, create the directories manually:
 
@@ -88,7 +102,8 @@ LARVA_KEY=/var/lib/larva-php/tls/key.pem
 
 Important notes:
 
-- `LARVA_ADDR` is used for both the TCP listener and the HTTP/3 UDP listener.
+- `LARVA_ADDR` is the TCP listener address. HTTP/3 uses the same port over UDP
+  only when the service is started with `--http3`.
 - `LARVA_WORKERS=0` runs a single process. With embedded PHP, prefer `0` or a
   small number; each worker is a separate process with its own PHP instance.
 - The certificate directory must already exist and be writable by `www-data`.
