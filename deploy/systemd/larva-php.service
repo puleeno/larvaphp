@@ -1,5 +1,5 @@
 [Unit]
-Description=LarvaPHP Application Server (embedded PHP, HTTP/3)
+Description=LarvaPHP Application Server (embedded PHP)
 Documentation=https://github.com/puleeno/larvaphp/tree/v1/docs/build-release-linux.md
 After=network-online.target
 Wants=network-online.target
@@ -9,12 +9,11 @@ Type=simple
 User=www-data
 Group=www-data
 EnvironmentFile=/etc/larva-php/larva-php.env
-ExecStart=/usr/local/bin/larva-php \
+ExecStart=/usr/bin/larva-php \
     --root ${LARVA_ROOT} \
     --addr ${LARVA_ADDR} \
     --workers ${LARVA_WORKERS} \
     --embedded \
-    --http3 \
     --cert ${LARVA_CERT} \
     --key ${LARVA_KEY}
 Restart=on-failure
