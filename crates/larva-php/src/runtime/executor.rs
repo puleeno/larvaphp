@@ -102,7 +102,7 @@ impl PhpExecutor for CgiExecutor {
         cmd.env("GATEWAY_INTERFACE", "CGI/1.1");
         // Identify as FrankenPHP-compatible so WordPress' got_url_rewrite()
         // ($is_caddy) reports pretty permalinks / dynamic robots.txt as supported.
-        cmd.env("SERVER_SOFTWARE", "LarvaPHP/1.13.5 (FrankenPHP-compatible)");
+        cmd.env("SERVER_SOFTWARE", "LarvaPHP/1.15.0 (FrankenPHP-compatible)");
         // Always apply the built-in ini overrides (opcache with a persistent
         // file cache) so this per-request spawn reuses compiled bytecode
         // instead of recompiling it on every request.

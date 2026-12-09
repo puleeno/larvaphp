@@ -1640,7 +1640,7 @@ fn execute_php_cgi(
     params.push(("PHP_SELF".into(), script_name.clone()));
     params.push(("REDIRECT_STATUS".into(), "200".into()));
     params.push(("GATEWAY_INTERFACE".into(), "CGI/1.1".into()));
-    params.push(("SERVER_SOFTWARE".into(), "LarvaPHP/1.13.5 (FrankenPHP-compatible)".into()));
+    params.push(("SERVER_SOFTWARE".into(), "LarvaPHP/1.15.0 (FrankenPHP-compatible)".into()));
     // HTTP_HOST (Host header) so WordPress/URLs resolve to the right host.
     let http_host = if ctx.server_port.is_empty()
         || ctx.server_port == "80"

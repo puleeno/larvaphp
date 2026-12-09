@@ -47,7 +47,7 @@ Verify the binary before installing:
 
 ```bash
 ./target/release/larva-php --version
-# LarvaPHP 1.13.5
+# LarvaPHP 1.15.0
 # PHP 8.3.33
 
 readelf -d target/release/larva-php | grep -E 'RUNPATH|libphp'
