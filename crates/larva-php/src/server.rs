@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH, Instant};
+use std::time::{SystemTime, UNIX_EPOCH, Instant};
 use std::io::Write;
 use bytes::Bytes;
 use flate2::{write::GzEncoder, Compression};
@@ -34,6 +34,20 @@ use tracing::{error, info, Level};
 
 /// HTTP/3 UDP port (0 = HTTP/3 disabled). Set once at startup.
 static H3_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Body type used by the TCP connection service.
+///
+/// PHP and static-file responses are fully buffered ([`Full`]), but proxied
+/// responses must be streamed so that Server-Sent Events and large downloads
+/// do not stall waiting for the upstream connection to close. Boxing lets both
+/// share one `service_fn` return type.
+pub type HttpResponseBody =
+    http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// Adapt a buffered response to [`HttpResponseBody`].
+pub fn box_full_response(resp: Response<Full<Bytes>>) -> Response<HttpResponseBody> {
+    resp.map(|body| body.map_err(|never| match never {}).boxed())
+}
 
 /// A connection accepted by the TCP listener, optionally wrapped in TLS.
 /// This lets the request handler stay identical for plain HTTP and HTTPS.
@@ -171,6 +185,9 @@ pub struct Server {
     pub edge_cache: Arc<EdgeCache>,
     /// Optional .htaccess rewrite rules loaded from document root.
     pub htaccess: Option<Arc<crate::config::RewriteMiddleware>>,
+    /// Optional reverse-proxy routes (matched by request Host).
+    #[cfg(feature = "proxy")]
+    pub proxy: Option<Arc<crate::proxy::ProxyTable>>,
 }
 
 /// Cached file metadata (nginx open_file_cache equivalent).
@@ -461,6 +478,8 @@ impl Server {
             acme_challenge_dir: None,
             htaccess: crate::config::RewriteMiddleware::from_root_htaccess(&abs_root).map(Arc::new),
             edge_cache: Arc::new(EdgeCache::new(&abs_root)),
+            #[cfg(feature = "proxy")]
+            proxy: None,
         })
     }
 
@@ -488,7 +507,15 @@ impl Server {
             acme_challenge_dir: None,
             htaccess: None,
             edge_cache: Arc::new(EdgeCache::new("")),
+            #[cfg(feature = "proxy")]
+            proxy: None,
         }
+    }
+
+    /// Install reverse-proxy routes for this server (matched by Host).
+    #[cfg(feature = "proxy")]
+    pub fn set_proxy(&mut self, proxy: Arc<crate::proxy::ProxyTable>) {
+        self.proxy = Some(proxy);
     }
 
     /// Set PHP configuration overrides (applied as `-d key=value` to php-cgi).
@@ -953,6 +980,27 @@ impl Server {
                 }
             }
         }
+
+        // Reverse proxy: match on the request Host before WordPress handling.
+        #[cfg(feature = "proxy")]
+        if let Some(proxy) = self.proxy.as_ref() {
+            let authority = req_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            if let Some(route) = proxy.lookup(authority) {
+                return Ok(crate::proxy::handle_parts(
+                    route,
+                    proxy,
+                    method,
+                    uri,
+                    req_headers,
+                    body,
+                    "0.0.0.0",
+                ));
+            }
+        }
 // Serve robots.txt directly (bypass PHP/front-controller fallback).
         // This must happen BEFORE resolve_script_path (which would append .php).
         let uri_path = uri.split('?').next().unwrap_or("");
@@ -1259,32 +1307,10 @@ impl Server {
             let peer_addr = stream.peer_addr().map_err(|e| Error::Io(e))?;
 
             let vhosts = vhosts.clone();
+            let client_ip = peer_addr.ip().to_string();
 
             tokio::spawn(async move {
-                #[cfg(feature = "tls")]
-                let stream = if let Some(acceptor) = &tls_acceptor {
-                    match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        acceptor.accept(stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(stream)) => ConnectionStream::Tls(stream),
-                        Ok(Err(e)) => {
-                            tracing::debug!("TLS handshake failed from {}: {}", peer_addr, e);
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::debug!("TLS handshake timed out from {}", peer_addr);
-                            return;
-                        }
-                    }
-                } else {
-                    ConnectionStream::Plain(stream)
-                };
-                #[cfg(not(feature = "tls"))]
                 let stream = ConnectionStream::Plain(stream);
-
                 let io = TokioIo::new(stream);
                 if let Err(err) = auto::Builder::new(hyper_util::rt::TokioExecutor::new())
                     .serve_connection(
@@ -1534,11 +1560,13 @@ impl Server {
         }
 
         let Some(path) = script_path else {
-            return Ok::<Response<Full<Bytes>>, hyper::Error>(error_page_response(
-                StatusCode::NOT_FOUND,
-                req.method().as_str(),
-                vec![],
-            ));
+            return Ok::<Response<Full<Bytes>>, hyper::Error>(
+                error_page_response(
+                    StatusCode::NOT_FOUND,
+                    req.method().as_str(),
+                    vec![],
+                ),
+            );
         };
 
         // Serve static files directly (not .php), nginx-style validators,
@@ -1551,12 +1579,14 @@ impl Server {
                     req.headers(),
                     &uri,
                 ) {
-                    Ok(response) => Ok(response),
-                    Err(_) => Ok(error_page_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        req.method().as_str(),
-                        vec![],
-                    )),
+                    Ok(response) => Ok::<Response<Full<Bytes>>, hyper::Error>(response),
+                    Err(_) => Ok::<Response<Full<Bytes>>, hyper::Error>(
+                        error_page_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            req.method().as_str(),
+                            vec![],
+                        ),
+                    ),
                 };
             }
         }

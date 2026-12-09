@@ -58,6 +58,9 @@ pub mod acme;
 #[cfg(feature = "panel")]
 pub use larva_php_panel as panel;
 
+#[cfg(feature = "proxy")]
+pub mod proxy;
+
 #[cfg(feature = "mercure")]
 pub mod mercure;
 
