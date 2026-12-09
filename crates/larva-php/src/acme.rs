@@ -148,7 +148,7 @@ impl AcmeClient {
         );
 
         let http = Client::builder()
-            .user_agent("LarvaPHP/1.13.5 (https://larvaphp.dev)")
+            .user_agent("LarvaPHP/1.15.0 (https://larvaphp.dev)")
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::Acme(format!("build http client: {}", e)))?;

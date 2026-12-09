@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "larva-php"
-version = "1.13.5"
+version = "1.15.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "larva-php-caddy"
-version = "1.13.5"
+version = "1.15.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "larva-php-extgen"
-version = "1.13.5"
+version = "1.15.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "larva-php-sys"
-version = "1.13.5"
+version = "1.15.0"
 dependencies = [
  "bindgen 0.70.1",
  "cc",
