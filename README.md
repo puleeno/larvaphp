@@ -125,7 +125,9 @@ cargo test --lib --features embedded,http3,acme,mercure
 without setting `LD_LIBRARY_PATH`.
 
 To run the all-feature release as a daemon, see
-[`docs/linux-daemon-service.md`](docs/linux-daemon-service.md). Ready-to-use
+[`docs/linux-daemon-service.md`](docs/linux-daemon-service.md). The canonical
+Linux install paths, permissions, upgrades and rollback are documented in
+[`docs/linux-install-layout.md`](docs/linux-install-layout.md). Ready-to-use
 systemd units and an env template live in
 [`deploy/systemd/`](deploy/systemd/).
 
