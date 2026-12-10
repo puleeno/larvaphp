@@ -711,7 +711,6 @@ impl Server {
             if let Some(route) = proxy.lookup(authority) {
                 return Ok(crate::proxy::handle_parts(
                     route,
-                    proxy,
                     method,
                     uri,
                     req_headers,
@@ -1130,8 +1129,8 @@ impl Server {
                                 let request_method = req.method().as_str().to_string();
 
                                 // Reverse proxy: match on the request Host before
-                                // any WordPress-specific handling. The proxy
-                                // module performs its own authentication gate.
+                                // any WordPress-specific handling. Authentication
+                                // is owned by the proxied application.
                                 #[cfg(feature = "proxy")]
                                 if let Some(proxy_table) = proxy_table.as_ref() {
                                     let authority = req
@@ -1147,7 +1146,6 @@ impl Server {
                                         return Ok::<Response<HttpResponseBody>, hyper::Error>(
                                             crate::proxy::handle_tcp(
                                                 route,
-                                                proxy_table,
                                                 req,
                                                 &client_ip,
                                                 scheme == "https",

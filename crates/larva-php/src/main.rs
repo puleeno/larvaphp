@@ -99,29 +99,6 @@ struct Args {
     #[arg(long = "proxy", value_name = "DOMAIN=URL")]
     proxy: Vec<String>,
 
-    /// Require login on a proxied host (repeatable). Credentials are checked
-    /// against the WordPress installation at --proxy-auth-wp-root.
-    #[arg(long = "proxy-auth", value_name = "DOMAIN")]
-    proxy_auth: Vec<String>,
-
-    /// WordPress document root used to validate proxy logins
-    /// (defaults to --root).
-    #[arg(long = "proxy-auth-wp-root", value_name = "DIR")]
-    proxy_auth_wp_root: Option<String>,
-
-    /// File holding the proxy session signing secret. Created with mode 0600
-    /// when missing; without it sessions expire on restart.
-    #[arg(long = "proxy-auth-secret-file", value_name = "FILE")]
-    proxy_auth_secret_file: Option<String>,
-
-    /// Proxy login session lifetime in hours.
-    #[arg(
-        long = "proxy-auth-session-hours",
-        value_name = "HOURS",
-        default_value = "12"
-    )]
-    proxy_auth_session_hours: u64,
-
     /// Show version information
     #[arg(short = 'v', long = "version")]
     version: bool,
@@ -180,10 +157,6 @@ fn print_usage(out: &mut dyn std::io::Write) {
     let _ = writeln!(
         out,
         "  larva-php --proxy host=url          Proxy a host to an upstream (repeatable)"
-    );
-    let _ = writeln!(
-        out,
-        "  larva-php --proxy-auth host         Require WordPress admin login for a proxied host"
     );
     let _ = writeln!(
         out,
@@ -392,24 +365,14 @@ fn main() -> ExitCode {
             server.set_php_ini(ini);
         }
 
-        // Reverse-proxy routes (matched by Host). Optional WordPress-backed
-        // authentication uses the same document root by default.
+        // Reverse-proxy routes (matched by Host). Proxied applications own
+        // their authentication; LarvaPHP only forwards requests.
         #[cfg(feature = "proxy")]
         let mut proxy_table = None;
         #[cfg(feature = "proxy")]
         if !args.proxy.is_empty() {
             let proxy_options = larva_php::proxy::ProxyOptions {
                 routes: args.proxy.clone(),
-                auth_hosts: args.proxy_auth.clone(),
-                wp_root: args
-                    .proxy_auth_wp_root
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&root)),
-                secret_file: args.proxy_auth_secret_file.as_deref().map(PathBuf::from),
-                session_ttl: std::time::Duration::from_secs(
-                    args.proxy_auth_session_hours.saturating_mul(3600),
-                ),
             };
             match larva_php::proxy::ProxyTable::from_options(&proxy_options) {
                 Ok(table) => {
