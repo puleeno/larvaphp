@@ -423,6 +423,7 @@ fn main() -> ExitCode {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&root).join(".well-known/acme-challenge"));
         let use_tls = args.tls || args.lets_encrypt;
+        #[cfg(feature = "tls")]
         if use_tls {
             let http_addr = std::net::SocketAddr::new(addr.ip(), 80);
             if let Err(e) =
@@ -431,6 +432,11 @@ fn main() -> ExitCode {
                 eprintln!("Failed to start HTTP challenge/redirect server: {}", e);
                 return ExitCode::from(1);
             }
+        }
+        #[cfg(not(feature = "tls"))]
+        if use_tls {
+            eprintln!("--tls/--lets-encrypt requires building with --features tls");
+            return ExitCode::from(1);
         }
 
         let (tls_cert, tls_key) = if args.lets_encrypt {

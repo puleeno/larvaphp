@@ -118,8 +118,8 @@ export PHP_LIB_DIR=/usr/lib
 export PHP_EMBED_LIB=php8.3
 export PHP_INCLUDES="$(php-config --includes)"
 cargo build --release -p larva-php --bin larva-php \
-  --features embedded,http3,acme,mercure
-cargo test --lib --features embedded,http3,acme,mercure
+  --features embedded,http3,acme,mercure,tls
+cargo test --lib --features embedded,http3,acme,mercure,tls
 ```
 
 `PHP_LIB_DIR` is embedded in the binary's RUNPATH, so the resulting binary runs

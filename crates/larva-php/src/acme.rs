@@ -976,7 +976,7 @@ impl AcmeClient {
         }
         let cert_path = self.config.cert_dir.join(CERT_FILENAME);
         for domain in &self.config.domains {
-            let status = Command::new("openssl")
+            let output = Command::new("openssl")
                 .args([
                     "x509",
                     "-in",
@@ -985,12 +985,15 @@ impl AcmeClient {
                     "-checkhost",
                     domain,
                 ])
-                // Suppress the per-name diagnostics; only the exit code matters.
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .status()
+                .output()
                 .map_err(|e| Error::Acme(format!("openssl x509 -checkhost: {}", e)))?;
-            if !status.success() {
+            // OpenSSL 3.0 exits with status 0 even when the hostname does not
+            // match (`Hostname … does NOT match certificate`), so the exit
+            // status alone is not sufficient; read the diagnostic instead.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || !stdout.contains("does match certificate") {
                 tracing::info!(
                     "certificate does not cover {}; requesting a new certificate",
                     domain
@@ -1145,5 +1148,55 @@ mod tests {
     fn decode_hex_odd_length_errors() {
         assert!(AcmeClient::decode_hex("dead").is_ok());
         assert!(AcmeClient::decode_hex("dea").is_err());
+    }
+
+    #[test]
+    fn cert_coverage_detects_missing_san() {
+        // OpenSSL 3.0 returns exit status 0 for `openssl x509 -checkhost` even
+        // when the name does not match, so coverage has to come from the
+        // diagnostic output rather than the exit code.
+        let dir = std::env::temp_dir().join(format!("larva-acme-san-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                dir.join("key.pem").to_str().unwrap(),
+                "-out",
+                dir.join("cert.pem").to_str().unwrap(),
+                "-days",
+                "2",
+                "-subj",
+                "/CN=example.com",
+                "-addext",
+                "subjectAltName=DNS:example.com",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // Skip when the local OpenSSL cannot generate a throwaway cert.
+        let Ok(status) = status else { return };
+        if !status.success() {
+            return;
+        }
+
+        let config = AcmeConfig {
+            email: "test@example.com".into(),
+            domains: vec!["example.com".into()],
+            cert_dir: dir.clone(),
+            challenge_dir: dir.join("challenges"),
+            staging: true,
+            renew_days: 30,
+        };
+        let mut client = AcmeClient::new(config).unwrap();
+        assert!(client.cert_covers_domains().unwrap());
+        client.config.domains.push("agents.example.com".into());
+        assert!(!client.cert_covers_domains().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
