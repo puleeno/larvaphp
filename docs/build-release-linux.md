@@ -95,9 +95,9 @@ export PHP_INCLUDES="$(php-config --includes)"
 
 ```bash
 cargo build --release -p larva-php --bin larva-php \
-  --features embedded,http3,acme,mercure
+  --features embedded,http3,acme,mercure,tls
 
-cargo test --lib --features embedded,http3,acme,mercure
+cargo test --lib --features embedded,http3,acme,mercure,tls
 ```
 
 The binary is written to `target/release/larva-php`.
