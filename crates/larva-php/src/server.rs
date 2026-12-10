@@ -992,7 +992,6 @@ impl Server {
             if let Some(route) = proxy.lookup(authority) {
                 return Ok(crate::proxy::handle_parts(
                     route,
-                    proxy,
                     method,
                     uri,
                     req_headers,
