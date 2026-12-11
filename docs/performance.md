@@ -67,7 +67,8 @@ a connection pool, so it is ready for `php-fpm` on Linux.
 | `ArcSwap` config hot-reload | `watcher.rs` | lock-free config reads |
 | FastCGI connection pool | `fastcgi.rs` | reuse TCP connection (Linux) |
 | Edge cache (Jankx page cache) | `edge_cache.rs`, `server.rs` | serve rendered pages without starting PHP |
-| Cached standard-level gzip | `server.rs` | smaller HTML responses; recompressed only on cache change |
+| Cached standard-level gzip | `server.rs` | smaller edge-cached HTML; recompressed only on cache change |
+| Dynamic gzip | `server.rs` | compresses PHP/HTML/JSON responses on cache misses |
 
 ## Edge-cache compression
 
@@ -80,6 +81,17 @@ The gzip result uses `Compression::default()` rather than `Compression::fast()`.
 On a real WordPress homepage this reduced the response from **37.3 KB to 27.4 KB**
 gzip (124,835 bytes of HTML) with no per-request compression cost. This matters
 most on mobile profiles where the document itself is on the critical path.
+
+## Dynamic response compression
+
+Edge-cached pages and static assets were already compressed, but every dynamic
+PHP response (the page-cache miss, admin-ajax JSON, feeds) was sent
+identity-encoded. `gzip_dynamic_response()` now compresses `text/*`, HTML, JSON,
+XML and SVG bodies when the client advertises `gzip`, recomputing
+`Content-Length` and adding `Vary: Accept-Encoding`. Responses under 860 bytes,
+`HEAD` requests and bodies that already carry `Content-Encoding` are left
+untouched. A ~205 KB WordPress homepage drops to ~40 KB, so the first visitor
+after a cache purge is not punished.
 
 ## How to make PHP fast
 
