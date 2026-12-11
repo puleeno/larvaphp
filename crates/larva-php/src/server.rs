@@ -671,6 +671,12 @@ impl Server {
             return Ok(build_response(status_code, headers, Bytes::from(body)));
         }
         let headers = strip_app_error_header(headers);
+        let (headers, body_bytes) = gzip_dynamic_response(
+            ctx.request_method.as_str(),
+            accepts_gzip,
+            headers,
+            body_bytes,
+        );
 
         let mut builder = Response::builder()
             .status(status_code)
@@ -872,6 +878,12 @@ impl Server {
         }
 
         let (headers, out_body) = maybe_error_page_parts(status, method, headers, out_body);
+        let accepts_gzip = req_headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("accept-encoding")
+                && value.to_ascii_lowercase().contains("gzip")
+        });
+        let (headers, out_body) =
+            gzip_dynamic_response(method, accepts_gzip, headers, out_body);
         Ok((status, headers, body_vec_for_head(method, out_body)))
     }
 
@@ -1515,6 +1527,12 @@ impl Server {
                                             );
                                         }
                                         let headers = strip_app_error_header(headers);
+                                        let (headers, body_bytes) = gzip_dynamic_response(
+                                            request_method.as_str(),
+                                            accepts_gzip,
+                                            headers,
+                                            body_bytes,
+                                        );
 
                                         let mut builder =
                                             Response::builder()
@@ -2530,6 +2548,68 @@ fn gzip_cache() -> &'static DashMap<String, CachedGzip> {
     GZIP_CACHE.get_or_init(DashMap::new)
 }
 
+/// Whether a response content type benefits from gzip. Mirrors the static
+/// file list (HTML/CSS/JS/JSON/XML/SVG/text) and also accepts charset params.
+fn is_compressible_content_type(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.starts_with("text/")
+        || ct.contains("javascript")
+        || ct.contains("json")
+        || ct.contains("xml")
+        || ct.contains("svg")
+        || ct.contains("html")
+}
+
+/// Gzip a dynamic (PHP/CGI) response body when the client accepts it.
+///
+/// Edge-cached pages and static files already had a compression path; dynamic
+/// WordPress responses (the homepage is ~200 KB of inline CSS/HTML) were sent
+/// uncompressed, which dominates mobile FCP. Bodies below 860 bytes are left
+/// alone: gzip framing would make them bigger.
+fn gzip_dynamic_response(
+    method: &str,
+    accepts_gzip: bool,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> (Vec<(String, String)>, Vec<u8>) {
+    if !accepts_gzip
+        || method.eq_ignore_ascii_case("HEAD")
+        || body.len() < 860
+        || headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+    {
+        return (headers, body);
+    }
+
+    let content_type = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    if !is_compressible_content_type(content_type) {
+        return (headers, body);
+    }
+
+    let Ok(compressed) = gzip_bytes(&body) else {
+        return (headers, body);
+    };
+    if compressed.len() >= body.len() {
+        return (headers, body);
+    }
+
+    let mut headers = headers;
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+    headers.push(("content-encoding".to_string(), "gzip".to_string()));
+    headers.push(("vary".to_string(), "Accept-Encoding".to_string()));
+    headers.push((
+        "content-length".to_string(),
+        compressed.len().to_string(),
+    ));
+
+    (headers, compressed.to_vec())
+}
+
 fn gzip_bytes(data: &[u8]) -> Result<Bytes> {
     // Cached HTML dominates the mobile critical path. A standard compression
     // level saves ~10KB on the homepage response without recalculating per
@@ -3343,6 +3423,71 @@ mod tests {
         assert!(s.starts_with("C:") || s.starts_with("c:"));
         assert!(s.contains("www"));
         assert!(s.contains("index.php"));
+    }
+
+    // === gzip_dynamic_response tests ===
+
+    fn html_headers() -> Vec<(String, String)> {
+        vec![
+            (
+                "content-type".to_string(),
+                "text/html; charset=UTF-8".to_string(),
+            ),
+            ("content-length".to_string(), "9999".to_string()),
+        ]
+    }
+
+    #[test]
+    fn dynamic_html_is_gzipped() {
+        let body = vec![b'a'; 4096];
+        let (headers, out) =
+            gzip_dynamic_response("GET", true, html_headers(), body.clone());
+
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("content-encoding") && v == "gzip"));
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("vary") && v == "Accept-Encoding"));
+        let len = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.parse::<usize>().unwrap())
+            .unwrap();
+        assert_eq!(len, out.len());
+        assert!(out.len() < body.len());
+    }
+
+    #[test]
+    fn dynamic_gzip_skips_when_not_accepted_head_or_small() {
+        let body = vec![b'a'; 4096];
+
+        let (h, out) = gzip_dynamic_response("GET", false, html_headers(), body.clone());
+        assert_eq!(out, body);
+        assert!(h
+            .iter()
+            .all(|(n, _)| !n.eq_ignore_ascii_case("content-encoding")));
+
+        let (h, out) = gzip_dynamic_response("HEAD", true, html_headers(), body.clone());
+        assert_eq!(out, body);
+        assert!(h
+            .iter()
+            .all(|(n, _)| !n.eq_ignore_ascii_case("content-encoding")));
+
+        let small = vec![b'a'; 100];
+        let (_, out) = gzip_dynamic_response("GET", true, html_headers(), small.clone());
+        assert_eq!(out, small);
+    }
+
+    #[test]
+    fn dynamic_gzip_skips_binary_content() {
+        let headers = vec![("content-type".to_string(), "image/jpeg".to_string())];
+        let body = vec![0u8; 4096];
+        let (headers, out) = gzip_dynamic_response("GET", true, headers, body.clone());
+        assert_eq!(out, body);
+        assert!(headers
+            .iter()
+            .all(|(n, _)| !n.eq_ignore_ascii_case("content-encoding")));
     }
 
     // === parse_cgi_output tests ===
