@@ -24,11 +24,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use dashmap::DashMap;
 
+use crate::config::{ServerConfig, LitespeedCacheConfig};
 use crate::context::{PhpContext, RequestOption};
 use crate::edge_cache::{CachedPage, EdgeCache};
 use crate::env::PreparedEnv;
 use crate::error_page;
 use crate::errors::{Error, Result};
+use crate::litespeed_cache::{
+    CacheControlHeader, ConfigurablePolicy, PhpContextAdapter,
+    ResponseBuilder, TagManager, VaryManager,
+};
 use crate::worker::Worker;
 use tracing::{error, info, Level};
 
@@ -188,6 +193,16 @@ pub struct Server {
     /// Optional reverse-proxy routes (matched by request Host).
     #[cfg(feature = "proxy")]
     pub proxy: Option<Arc<crate::proxy::ProxyTable>>,
+    /// LiteSpeed Cache configuration for LSCWP compatibility.
+    pub litespeed_cache: LitespeedCacheConfig,
+    /// Compiled cache policy (built from config).
+    pub cache_policy: Option<Arc<dyn crate::litespeed_cache::CachePolicy>>,
+    /// Vary manager for cache differentiation.
+    pub vary_manager: Arc<tokio::sync::Mutex<VaryManager>>,
+    /// Tag manager for X-LiteSpeed-Tag header.
+    pub tag_manager: Arc<tokio::sync::Mutex<TagManager>>,
+    /// Cache control header decorator.
+    pub cache_decorator: Option<Arc<CacheControlHeader>>,
 }
 
 /// Cached file metadata (nginx open_file_cache equivalent).
@@ -480,7 +495,81 @@ impl Server {
             edge_cache: Arc::new(EdgeCache::new(&abs_root)),
             #[cfg(feature = "proxy")]
             proxy: None,
+            litespeed_cache: LitespeedCacheConfig::default(),
+            cache_policy: None,
+            vary_manager: Arc::new(tokio::sync::Mutex::new(VaryManager::new())),
+            tag_manager: Arc::new(tokio::sync::Mutex::new(TagManager::new())),
+            cache_decorator: None,
         })
+    }
+
+    /// Create a server from a ServerConfig.
+    pub fn from_config(config: &ServerConfig) -> Result<Self> {
+        let mut server = Self::new(&config.root.to_string_lossy())?;
+        server.name = config.server_name.clone();
+        server.split_path = config.split_path.clone();
+        server.env = config.env.clone();
+        server.max_body_size = config.max_body_size;
+        server.litespeed_cache = config.litespeed_cache.clone();
+        server.htaccess = crate::config::RewriteMiddleware::from_root_htaccess(&config.root.to_string_lossy()).map(Arc::new);
+        server.edge_cache = Arc::new(EdgeCache::new(&config.root.to_string_lossy()));
+        server.rate_limiter = RateLimiter::new(config.rate_limit.clone());
+        server.init_cache_policy();
+        Ok(server)
+    }
+
+    /// Initialize cache policy and decorator from litespeed_cache config.
+    pub fn init_cache_policy(&mut self) {
+        if !self.litespeed_cache.enabled {
+            return;
+        }
+
+        // Build ConfigurablePolicy from litespeed_cache config
+        let policy = Arc::new(ConfigurablePolicy {
+            cache_ttl_pub: self.litespeed_cache.cache_ttl_pub,
+            cache_ttl_priv: self.litespeed_cache.cache_ttl_priv,
+            cache_ttl_frontpage: self.litespeed_cache.cache_ttl_frontpage,
+            cache_ttl_feed: self.litespeed_cache.cache_ttl_feed,
+            cache_ttl_rest: self.litespeed_cache.cache_ttl_rest,
+            exclude_paths: self.litespeed_cache.exclude_paths.clone(),
+            exclude_cookies: self.litespeed_cache.exclude_cookies.clone(),
+            exclude_qs: self.litespeed_cache.exclude_qs.clone(),
+            exclude_user_agents: self.litespeed_cache.exclude_user_agents.clone(),
+            force_public_uris: self.litespeed_cache.force_public_uris.clone(),
+            force_cache_uris: self.litespeed_cache.force_cache_uris.clone(),
+            cache_mobile: self.litespeed_cache.cache_mobile,
+            mobile_rules: self.litespeed_cache.mobile_rules.clone(),
+            cache_exc_roles: self.litespeed_cache.cache_exc_roles.clone(),
+        });
+
+        // Initialize vary manager with configured vary cookies/headers
+        let mut vary = VaryManager::new();
+        for cookie in &self.litespeed_cache.vary_cookies {
+            vary.add_cookie(cookie.clone());
+        }
+        for header in &self.litespeed_cache.vary_headers {
+            vary.add_header(header.clone());
+        }
+
+        // Clone vary for the manager before moving into decorator
+        let vary_for_manager = vary.clone();
+
+        // Create decorator
+        let decorator = Arc::new(CacheControlHeader::new(
+            policy.clone(),
+            vary,
+            TagManager::new(),
+            crate::litespeed_cache::EsiProcessor::new(
+                self.litespeed_cache.enable_esi,
+                self.litespeed_cache.enable_esi_for_non_ls,
+            ),
+            Arc::new(crate::litespeed_cache::MemoryPurgeSink::default()),
+        ));
+
+        self.cache_policy = Some(policy);
+        // Re-initialize vary_manager with the new config
+        *self.vary_manager.try_lock().unwrap() = vary_for_manager;
+        self.cache_decorator = Some(decorator);
     }
 
     /// Create a fallback server (used when no server is registered).
@@ -509,6 +598,11 @@ impl Server {
             edge_cache: Arc::new(EdgeCache::new("")),
             #[cfg(feature = "proxy")]
             proxy: None,
+            litespeed_cache: LitespeedCacheConfig::default(),
+            cache_policy: None,
+            vary_manager: Arc::new(tokio::sync::Mutex::new(VaryManager::new())),
+            tag_manager: Arc::new(tokio::sync::Mutex::new(TagManager::new())),
+            cache_decorator: None,
         }
     }
 
@@ -935,6 +1029,50 @@ impl Server {
             body_bytes,
         );
 
+        // Convert body to string for ESI processing
+        let mut body_string = String::from_utf8_lossy(&body_bytes).to_string();
+
+        // Handle LiteSpeed Cache protocol
+        let is_litespeed_server = true; // We are LiteSpeed-compatible
+        let mut final_headers = headers;
+
+        // Check for X-LiteSpeed-Purge request header
+        if let Some(purge_header) = ctx.env.iter().find_map(|(k, v)| {
+            let key = String::from_utf8_lossy(k);
+            if key.eq_ignore_ascii_case("http_x_litespeed_purge") {
+                Some(String::from_utf8_lossy(v).to_string())
+            } else {
+                None
+            }
+        }) {
+            if let Some(decorator) = &self.cache_decorator {
+                decorator.handle_purge_header(&purge_header);
+            }
+        }
+
+        // Apply cache control headers if decorator is available
+        if let Some(decorator) = &self.cache_decorator {
+            let mut response_builder = ResponseBuilder::new();
+            response_builder.set_status(status_code.as_u16());
+            for (name, value) in &final_headers {
+                response_builder.add_header(name, value);
+            }
+            response_builder.set_body(body_string.clone());
+
+            let _cache_control = decorator.apply(&ctx, &mut response_builder);
+
+            // Process body for ESI
+            decorator.process_body(&mut body_string, is_litespeed_server);
+
+            // Extract updated headers from decorator
+            let response = response_builder.build();
+            for (name, value) in response.headers {
+                final_headers.push((name, value));
+            }
+
+            body_string = response.body;
+        }
+
         let mut builder = Response::builder()
             .status(status_code)
             .header("server", "LarvaPHP")
@@ -945,11 +1083,11 @@ impl Server {
             builder = builder.header("alt-svc", alt);
         }
 
-        for (name, value) in &headers {
+        for (name, value) in &final_headers {
             builder = builder.header(name, value);
         }
 
-        Ok(builder.body(Full::new(Bytes::from(body_bytes))).unwrap())
+        Ok(builder.body(Full::new(Bytes::from(body_string))).unwrap())
     }
 
     /// Handle a request represented as raw parts (method, uri, headers, body).
@@ -1164,7 +1302,48 @@ impl Server {
         });
         let (headers, out_body) =
             gzip_dynamic_response(method, accepts_gzip, headers, out_body);
-        Ok((status, headers, body_vec_for_head(method, out_body)))
+
+        // Handle LiteSpeed Cache protocol for HTTP/3
+        let mut body_string = String::from_utf8_lossy(&out_body).to_string();
+        let mut final_headers = headers;
+
+        if let Some(decorator) = &self.cache_decorator {
+            let mut response_builder = ResponseBuilder::new();
+            response_builder.set_status(status.as_u16());
+            for (name, value) in &final_headers {
+                response_builder.add_header(name, value);
+            }
+            response_builder.set_body(body_string.clone());
+
+            // Build a minimal RequestContext for cache evaluation directly
+            let mut req_env = PreparedEnv::new();
+            for (k, v) in &ctx.env {
+                req_env.insert(k.clone(), v.clone());
+            }
+            let cache_ctx = PhpContextAdapter::adapt_from_parts(
+                method,
+                uri,
+                &ctx.server_name,
+                &ctx.server_port,
+                &ctx.https,
+                &req_env,
+            );
+
+            let _cache_control = decorator.apply_with_context(&cache_ctx, &mut response_builder);
+
+            // Process body for ESI
+            decorator.process_body(&mut body_string, true);
+
+            // Extract updated headers from decorator
+            let response = response_builder.build();
+            for (name, value) in response.headers {
+                final_headers.push((name, value));
+            }
+
+            body_string = response.body;
+        }
+
+        Ok((status, final_headers, body_string.into_bytes()))
     }
 
     /// Resolve the PHP script path from the request URI.
