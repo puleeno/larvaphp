@@ -938,6 +938,9 @@ impl Server {
             match alt {
                 Some(ref p) if std::path::Path::new(p).exists() => alt.unwrap(),
                 _ => {
+                    if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                        return Ok(build_response(status, headers, Bytes::from(body)));
+                    }
                     return Ok(error_page_response(
                         StatusCode::NOT_FOUND,
                         req.method().as_str(),
@@ -984,6 +987,9 @@ impl Server {
                 }
             }
             // No robots.txt — fall through to 404.
+            if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                return Ok(build_response(status, headers, Bytes::from(body)));
+            }
             return Ok(error_page_response(
                 StatusCode::NOT_FOUND,
                 req.method().as_str(),
@@ -1684,13 +1690,18 @@ impl Server {
                         .map(|e| e.to_string_lossy() != "php")
                         .unwrap_or(false);
                     if is_static {
-                        return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                            error_page_response(
-                                StatusCode::NOT_FOUND,
-                                req.method().as_str(),
-                                vec![],
-                            ),
-                        );
+                        if let Some((status, headers, body)) = vhost.custom_error_parts(404) {
+                            let mut builder = Response::builder().status(status);
+                            for (name, value) in headers {
+                                builder = builder.header(name, value);
+                            }
+                            return Ok(builder.body(Full::new(Bytes::from(body))).unwrap());
+                        }
+                        return Ok::<Response<Full<Bytes>>, hyper::Error>(error_page_response(
+                            StatusCode::NOT_FOUND,
+                            req.method().as_str(),
+                            vec![],
+                        ));
                     }
                     resolve_index_php_static(&uri, &root)
                 }
@@ -1764,13 +1775,18 @@ impl Server {
         }
 
         let Some(path) = script_path else {
-            return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                error_page_response(
-                    StatusCode::NOT_FOUND,
-                    req.method().as_str(),
-                    vec![],
-                ),
-            );
+            if let Some((status, headers, body)) = vhost.custom_error_parts(404) {
+                let mut builder = Response::builder().status(status);
+                for (name, value) in headers {
+                    builder = builder.header(name, value);
+                }
+                return Ok(builder.body(Full::new(Bytes::from(body))).unwrap());
+            }
+            return Ok::<Response<Full<Bytes>>, hyper::Error>(error_page_response(
+                StatusCode::NOT_FOUND,
+                req.method().as_str(),
+                vec![],
+            ));
         };
 
         // Serve static files directly (not .php), nginx-style validators,

@@ -861,11 +861,35 @@ impl Middleware for RewriteMiddleware {
         }
         Ok(None)
     }
+}
 
+impl RewriteMiddleware {
     /// Returns the custom error document path for a given status code, if configured.
     /// e.g. `ErrorDocument 404 /custom-404.php` => Some("/custom-404.php")
     pub fn error_document(&self, status: u16) -> Option<&str> {
         self.error_documents.get(&status).map(|s| s.as_str())
+    }
+
+    pub fn apply_path(&self, uri: &str, headers: &[(String, String)], root: &str) -> Option<String> {
+        let path = uri.split('?').next().unwrap_or(uri).to_string();
+        let query = uri.split_once('?').map(|(_, q)| q.to_string());
+        for rule in self.rules.iter() {
+            if !rule.conds.iter().all(|c| c.matches(&path, headers, root)) {
+                continue;
+            }
+            if rule.pattern.is_match(&path) {
+                let mut new_path = rule.pattern.replace_all(&path, &rule.replacement).to_string();
+                if new_path == "-" {
+                    if matches!(rule.flag, RewriteFlag::Last) { return None; }
+                    continue;
+                }
+                if let Some(q) = &query {
+                    if !new_path.contains('?') { new_path.push('?'); new_path.push_str(q); }
+                }
+                return Some(new_path);
+            }
+        }
+        None
     }
 
     /// Serve a custom error document file from disk, relative to the document root.
@@ -892,30 +916,6 @@ impl Middleware for RewriteMiddleware {
         headers.push(("server".to_string(), "LarvaPHP".to_string()));
         let code = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::NOT_FOUND);
         Some((code, headers, content.into_bytes()))
-    }
-}
-
-impl RewriteMiddleware {
-    pub fn apply_path(&self, uri: &str, headers: &[(String, String)], root: &str) -> Option<String> {
-        let path = uri.split('?').next().unwrap_or(uri).to_string();
-        let query = uri.split_once('?').map(|(_, q)| q.to_string());
-        for rule in self.rules.iter() {
-            if !rule.conds.iter().all(|c| c.matches(&path, headers, root)) {
-                continue;
-            }
-            if rule.pattern.is_match(&path) {
-                let mut new_path = rule.pattern.replace_all(&path, &rule.replacement).to_string();
-                if new_path == "-" {
-                    if matches!(rule.flag, RewriteFlag::Last) { return None; }
-                    continue;
-                }
-                if let Some(q) = &query {
-                    if !new_path.contains('?') { new_path.push('?'); new_path.push_str(q); }
-                }
-                return Some(new_path);
-            }
-        }
-        None
     }
 
     pub fn from_root_htaccess(root: &str) -> Option<Self> {
