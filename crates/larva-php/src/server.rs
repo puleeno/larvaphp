@@ -1197,9 +1197,14 @@ impl Server {
             match self.resolve_index_php(&request_uri) {
                 Some(p) if std::path::Path::new(&p).exists() => p,
                 _ => {
+                    if let Some((status, headers, body)) =
+                        self.custom_error_parts(StatusCode::NOT_FOUND.as_u16())
+                    {
+                        return Ok((status, headers, body));
+                    }
                     let (headers, body) =
                         error_page_parts(StatusCode::NOT_FOUND, method, vec![]);
-                    return Ok((StatusCode::NOT_FOUND, headers, body))
+                    return Ok((StatusCode::NOT_FOUND, headers, body));
                 }
             }
         } else {
