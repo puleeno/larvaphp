@@ -503,6 +503,15 @@ impl Server {
         })
     }
 
+    /// Returns a custom error document response for the given status code, if
+    /// configured via `ErrorDocument` in `.htaccess`. Returns None if no custom
+    /// document is configured or the file doesn't exist.
+    pub fn custom_error_parts(&self, status: u16) -> Option<(hyper::StatusCode, Vec<(String, String)>, Vec<u8>)> {
+        self.htaccess
+            .as_ref()
+            .and_then(|ht| ht.serve_error_document(status, &self.root))
+    }
+
     /// Create a server from a ServerConfig.
     pub fn from_config(config: &ServerConfig) -> Result<Self> {
         let mut server = Self::new(&config.root.to_string_lossy())?;
