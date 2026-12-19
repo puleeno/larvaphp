@@ -376,6 +376,15 @@ impl Server {
         })
     }
 
+    /// Returns a custom error document response for the given status code, if
+    /// configured via `ErrorDocument` in `.htaccess`. Returns None if no custom
+    /// document is configured or the file doesn't exist.
+    pub fn custom_error_parts(&self, status: u16) -> Option<(hyper::StatusCode, Vec<(String, String)>, Vec<u8>)> {
+        self.htaccess
+            .as_ref()
+            .and_then(|ht| ht.serve_error_document(status, &self.root))
+    }
+
     /// Create a server from a ServerConfig.
     pub fn from_config(config: &ServerConfig) -> Result<Self> {
         let mut server = Self::new(&config.root.to_string_lossy())?;
@@ -672,6 +681,9 @@ impl Server {
             match alt {
                 Some(ref p) if std::path::Path::new(p).exists() => alt.unwrap(),
                 _ => {
+                    if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                        return Ok(build_response(status, headers, Bytes::from(body)));
+                    }
                     return Ok(error_page_response(
                         StatusCode::NOT_FOUND,
                         req.method().as_str(),
@@ -718,6 +730,9 @@ impl Server {
                 }
             }
             // No robots.txt — fall through to 404.
+            if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                return Ok(build_response(status, headers, Bytes::from(body)));
+            }
             return Ok(error_page_response(
                 StatusCode::NOT_FOUND,
                 req.method().as_str(),
@@ -908,9 +923,14 @@ impl Server {
             match self.resolve_index_php(&request_uri) {
                 Some(p) if std::path::Path::new(&p).exists() => p,
                 _ => {
+                    if let Some((status, headers, body)) =
+                        self.custom_error_parts(StatusCode::NOT_FOUND.as_u16())
+                    {
+                        return Ok((status, headers, body));
+                    }
                     let (headers, body) =
                         error_page_parts(StatusCode::NOT_FOUND, method, vec![]);
-                    return Ok((StatusCode::NOT_FOUND, headers, body))
+                    return Ok((StatusCode::NOT_FOUND, headers, body));
                 }
             }
         } else {
@@ -1452,6 +1472,13 @@ impl Server {
                         .map(|e| e.to_string_lossy() != "php")
                         .unwrap_or(false);
                     if is_static {
+                        if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                            return Ok(box_full_response(build_response(
+                                status,
+                                headers,
+                                Bytes::from(body),
+                            )));
+                        }
                         return Ok::<Response<HttpResponseBody>, hyper::Error>(
                             box_full_response(error_page_response(
                                 StatusCode::NOT_FOUND,
@@ -1468,6 +1495,13 @@ impl Server {
         };
 
         let Some(path) = script_path else {
+            if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                return Ok(box_full_response(build_response(
+                    status,
+                    headers,
+                    Bytes::from(body),
+                )));
+            }
             return Ok::<Response<HttpResponseBody>, hyper::Error>(box_full_response(
                 error_page_response(
                     StatusCode::NOT_FOUND,

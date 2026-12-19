@@ -703,6 +703,7 @@ struct HtaccessRule {
 
 pub struct RewriteMiddleware {
     rules: Arc<[HtaccessRule]>,
+    error_documents: HashMap<u16, String>,
 }
 
 impl RewriteMiddleware {
@@ -716,7 +717,10 @@ impl RewriteMiddleware {
                 flag: r.flag,
             })
             .collect();
-        Self { rules }
+        Self {
+            rules,
+            error_documents: HashMap::new(),
+        }
     }
 
     pub fn from_htaccess(content: &str) -> Result<Self> {
@@ -727,6 +731,7 @@ impl RewriteMiddleware {
         let mut rules = Vec::new();
         let mut pending_conds: Vec<RewriteCond> = Vec::new();
         let mut rewrite_base = base.trim().to_string();
+        let mut error_documents: HashMap<u16, String> = HashMap::new();
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') { continue; }
@@ -777,12 +782,26 @@ impl RewriteMiddleware {
                 }
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("ErrorDocument ") {
+                let parts: Vec<&str> = rest.splitn(2, char::is_whitespace).collect();
+                if parts.len() >= 2 {
+                    let status_code: u16 = parts[0].parse().unwrap_or(0);
+                    let path = parts[1].trim().to_string();
+                    if status_code > 0 && !path.is_empty() {
+                        error_documents.insert(status_code, path);
+                    }
+                }
+                continue;
+            }
             // non-rule line resets pending conds in simple parser
             if !line.starts_with("Rewrite") {
                 pending_conds.clear();
             }
         }
-        Ok(Self { rules: rules.into_iter().collect() })
+        Ok(Self {
+            rules: rules.into_iter().collect(),
+            error_documents,
+        })
     }
 }
 
@@ -845,6 +864,12 @@ impl Middleware for RewriteMiddleware {
 }
 
 impl RewriteMiddleware {
+    /// Returns the custom error document path for a given status code, if configured.
+    /// e.g. `ErrorDocument 404 /custom-404.php` => Some("/custom-404.php")
+    pub fn error_document(&self, status: u16) -> Option<&str> {
+        self.error_documents.get(&status).map(|s| s.as_str())
+    }
+
     pub fn apply_path(&self, uri: &str, headers: &[(String, String)], root: &str) -> Option<String> {
         let path = uri.split('?').next().unwrap_or(uri).to_string();
         let query = uri.split_once('?').map(|(_, q)| q.to_string());
@@ -865,6 +890,32 @@ impl RewriteMiddleware {
             }
         }
         None
+    }
+
+    /// Serve a custom error document file from disk, relative to the document root.
+    /// Returns (status, headers, body) if the file exists and can be read.
+    pub fn serve_error_document(
+        &self,
+        status: u16,
+        root: &str,
+    ) -> Option<(hyper::StatusCode, Vec<(String, String)>, Vec<u8>)> {
+        let path = self.error_document(status)?;
+        let full_path = if path.starts_with('/') {
+            std::path::Path::new(root).join(path.trim_start_matches('/'))
+        } else {
+            std::path::Path::new(root).join(path)
+        };
+        let content = std::fs::read_to_string(&full_path).ok()?;
+        let content_type = if full_path.extension().map(|e| e == "html").unwrap_or(false) {
+            "text/html; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        let mut headers = Vec::new();
+        headers.push(("content-type".to_string(), content_type.to_string()));
+        headers.push(("server".to_string(), "LarvaPHP".to_string()));
+        let code = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::NOT_FOUND);
+        Some((code, headers, content.into_bytes()))
     }
 
     pub fn from_root_htaccess(root: &str) -> Option<Self> {
