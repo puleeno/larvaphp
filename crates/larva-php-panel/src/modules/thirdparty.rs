@@ -1,7 +1,9 @@
 //! Third-party service management (MySQL, phpMyAdmin, ...).
 //!
-//! Deep system integration: package install, service lifecycle, config file
-//! generation (my.ini / my.cnf, config.inc.php), and panel-driven orchestration.
+//! Deep system integration: package install via LarvaPHP package manager,
+//! service lifecycle, config file generation (my.ini / my.cnf, config.inc.php),
+//! and panel-driven orchestration. No dependency on Laragon, XAMPP, or any
+//! third-party stack — purely per-OS package management.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,55 +13,13 @@ use std::time::Duration;
 use crate::api::{
     ThirdPartyService,
 };
+use crate::modules::package_manager;
 
 // ============================================================================
-// OS detection
+// OS detection (re-exported from package_manager for convenience)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum OsKind {
-    Windows,
-    Linux,
-    Macos,
-    Unknown,
-}
-
-pub fn detect_os() -> OsKind {
-    if cfg!(windows) {
-        OsKind::Windows
-    } else if cfg!(target_os = "linux") {
-        OsKind::Linux
-    } else if cfg!(target_os = "macos") {
-        OsKind::Macos
-    } else {
-        OsKind::Unknown
-    }
-}
-
-// ============================================================================
-// Paths
-// ============================================================================
-
-/// Default MySQL install root on Windows (Laragon/XAMPP style).
-fn default_mysql_root_windows() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from(r"C:\laragon\bin\mysql"),
-        PathBuf::from(r"C:\xampp\mysql"),
-        PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 8.0"),
-        PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 8.4"),
-    ];
-    candidates.iter().find(|p| p.is_dir()).cloned()
-}
-
-/// Default phpMyAdmin install root on Windows.
-fn default_pma_root_windows() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from(r"C:\laragon\etc\apps\phpMyAdmin"),
-        PathBuf::from(r"C:\xampp\phpMyAdmin"),
-        PathBuf::from(r"C:\laragon\www\phpmyadmin"),
-    ];
-    candidates.iter().find(|p| p.is_dir()).cloned()
-}
+pub use crate::modules::package_manager::{OsKind, detect_os};
 
 // ============================================================================
 // Config generation (deep syntax)
@@ -223,39 +183,26 @@ $cfg['blowfish_secret']                        = '{}';
 }
 
 // ============================================================================
-// Service discovery
+// Binary discovery (PATH + common locations, no Laragon hardcoding)
 // ============================================================================
 
-/// Find the mysqld binary path.
+/// Find the mysqld binary path via PATH or common OS locations.
 fn find_mysqld() -> Option<PathBuf> {
+    // First check PATH
+    if which::which("mysqld").ok().is_some() {
+        return which::which("mysqld").ok();
+    }
     let os = detect_os();
     match os {
         OsKind::Windows => {
-            // Common locations
             let candidates = [
-                PathBuf::from(r"C:\laragon\bin\mysql\mysql-8.4.3-winx64\bin\mysqld.exe"),
-                PathBuf::from(r"C:\laragon\bin\mysql\mysql-8.0.34-winx64\bin\mysqld.exe"),
-                PathBuf::from(r"C:\xampp\mysql\bin\mysqld.exe"),
                 PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 8.0\bin\mysqld.exe"),
                 PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 8.4\bin\mysqld.exe"),
+                PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 9.0\bin\mysqld.exe"),
             ];
             for c in &candidates {
                 if c.is_file() {
                     return Some(c.clone());
-                }
-            }
-            // Scan laragon bin/mysql/*/bin/mysqld.exe
-            if let Some(root) = default_mysql_root_windows() {
-                if let Ok(entries) = fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_dir() {
-                            let bin = p.join("bin").join("mysqld.exe");
-                            if bin.is_file() {
-                                return Some(bin);
-                            }
-                        }
-                    }
                 }
             }
             None
@@ -268,43 +215,49 @@ fn find_mysqld() -> Option<PathBuf> {
             }
             None
         }
+        OsKind::Macos => {
+            for c in ["/usr/local/mysql/bin/mysqld", "/opt/homebrew/bin/mysqld", "/usr/bin/mysqld"] {
+                if Path::new(c).is_file() {
+                    return Some(PathBuf::from(c));
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
 
-/// Find the mysql client binary path.
+/// Find the mysql client binary path via PATH or common OS locations.
 fn find_mysql_client() -> Option<PathBuf> {
+    // First check PATH
+    if let Ok(p) = which::which("mysql") {
+        return Some(p);
+    }
     let os = detect_os();
     match os {
         OsKind::Windows => {
             let candidates = [
-                PathBuf::from(r"C:\laragon\bin\mysql\mysql-8.4.3-winx64\bin\mysql.exe"),
-                PathBuf::from(r"C:\xampp\mysql\bin\mysql.exe"),
                 PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 8.0\bin\mysql.exe"),
                 PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 8.4\bin\mysql.exe"),
+                PathBuf::from(r"C:\Program Files\MySQL\MySQL Server 9.0\bin\mysql.exe"),
             ];
             for c in &candidates {
                 if c.is_file() {
                     return Some(c.clone());
                 }
             }
-            if let Some(root) = default_mysql_root_windows() {
-                if let Ok(entries) = fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_dir() {
-                            let bin = p.join("bin").join("mysql.exe");
-                            if bin.is_file() {
-                                return Some(bin);
-                            }
-                        }
-                    }
-                }
-            }
             None
         }
         OsKind::Linux => {
             for c in ["/usr/bin/mysql", "/usr/local/bin/mysql"] {
+                if Path::new(c).is_file() {
+                    return Some(PathBuf::from(c));
+                }
+            }
+            None
+        }
+        OsKind::Macos => {
+            for c in ["/usr/local/mysql/bin/mysql", "/opt/homebrew/bin/mysql", "/usr/bin/mysql"] {
                 if Path::new(c).is_file() {
                     return Some(PathBuf::from(c));
                 }
@@ -331,7 +284,7 @@ fn is_mysqld_running() -> bool {
                 Err(_) => false,
             }
         }
-        OsKind::Linux => {
+        OsKind::Linux | OsKind::Macos => {
             let out = Command::new("pgrep").args(["mysqld"]).output();
             match out {
                 Ok(o) => !o.stdout.is_empty(),
@@ -347,67 +300,21 @@ fn is_mysqld_running() -> bool {
 // ============================================================================
 
 /// Ensure MySQL is installed (detect existing or install via package manager).
-pub fn ensure_mysql_installed(version: &str) -> Result<String, String> {
+pub fn ensure_mysql_installed(_version: &str) -> Result<String, String> {
     if let Some(mysqld) = find_mysqld() {
         return Ok(mysqld.to_string_lossy().to_string());
     }
 
-    let os = detect_os();
-    match os {
-        OsKind::Windows => install_mysql_windows(version),
-        OsKind::Linux => install_mysql_linux(version),
-        _ => Err("Unsupported OS for MySQL auto-install".to_string()),
-    }
-}
+    // Install via LarvaPHP package manager (per-OS)
+    package_manager::ensure_installed("mysql")?;
 
-fn install_mysql_windows(_version: &str) -> Result<String, String> {
-    // Try chocolatey
-    if Command::new("choco").arg("--version").output().is_ok() {
-        let status = Command::new("choco")
-            .args(["install", "mysql", "-y"])
-            .status()
-            .map_err(|e| format!("choco failed: {}", e))?;
-        if status.success() {
-            if let Some(p) = find_mysqld() {
-                return Ok(p.to_string_lossy().to_string());
-            }
-        }
+    if let Some(p) = find_mysqld() {
+        return Ok(p.to_string_lossy().to_string());
     }
-    // Try winget
-    if Command::new("winget").arg("--version").output().is_ok() {
-        let status = Command::new("winget")
-            .args(["install", "MySQL.MySQL", "-s", "winget"])
-            .status()
-            .map_err(|e| format!("winget failed: {}", e))?;
-        if status.success() {
-            if let Some(p) = find_mysqld() {
-                return Ok(p.to_string_lossy().to_string());
-            }
-        }
-    }
-    Err("MySQL not found and auto-install failed. Please install MySQL manually (e.g. Laragon/XAMPP/MySQL Installer) and point the panel to its install path.".to_string())
-}
 
-fn install_mysql_linux(_version: &str) -> Result<String, String> {
-    let status = if Command::new("apt-get").arg("--version").output().is_ok() {
-        Command::new("apt-get")
-            .args(["install", "-y", "mysql-server"])
-            .status()
-            .map_err(|e| format!("apt-get failed: {}", e))?
-    } else if Command::new("yum").arg("--version").output().is_ok() {
-        Command::new("yum")
-            .args(["install", "-y", "mysql-server"])
-            .status()
-            .map_err(|e| format!("yum failed: {}", e))?
-    } else {
-        return Err("No supported package manager found".to_string());
-    };
-    if status.success() {
-        if let Some(p) = find_mysqld() {
-            return Ok(p.to_string_lossy().to_string());
-        }
-    }
-    Err("MySQL install failed".to_string())
+    Err(format!(
+        "MySQL not found and auto-install failed. Install MySQL manually and point the panel to its install path."
+    ))
 }
 
 /// Write MySQL config file (my.ini / my.cnf).
@@ -496,6 +403,14 @@ pub fn start_mysql() -> Result<(), String> {
                 _ => return Err("MySQL failed to start".to_string()),
             }
         }
+        OsKind::Macos => {
+            let s = Command::new("brew").args(["services", "start", "mysql"]).status();
+            match s {
+                Ok(st) if st.success() => return Ok(()),
+                _ => {}
+            }
+            Err("MySQL failed to start".to_string())
+        }
         _ => Err("Unsupported OS".to_string()),
     }
 }
@@ -531,6 +446,13 @@ pub fn stop_mysql() -> Result<(), String> {
                 _ => return Err("MySQL failed to stop".to_string()),
             }
         }
+        OsKind::Macos => {
+            let s = Command::new("brew").args(["services", "stop", "mysql"]).status();
+            match s {
+                Ok(st) if st.success() => return Ok(()),
+                _ => return Err("MySQL failed to stop".to_string()),
+            }
+        }
         _ => Err("Unsupported OS".to_string()),
     }
 }
@@ -555,7 +477,7 @@ pub fn mysql_status() -> String {
 // phpMyAdmin install / configure
 // ============================================================================
 
-/// Download and install phpMyAdmin into the given directory.
+/// Install phpMyAdmin via the LarvaPHP package manager.
 pub fn install_phpmyadmin(dest_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("create pma dir failed: {}", e))?;
 
@@ -564,76 +486,17 @@ pub fn install_phpmyadmin(dest_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    // Try to download phpMyAdmin (latest stable)
-    let url = "https://files.phpmyadmin.net/phpMyAdmin/5.2.1/phpMyAdmin-5.2.1-all-languages.zip";
-    let zip_path = dest_dir.join("phpmyadmin.zip");
+    // Install via LarvaPHP package manager (per-OS)
+    package_manager::ensure_installed("phpmyadmin")?;
 
-    // Use curl if available
-    if Command::new("curl").arg("--version").output().is_ok() {
-        let status = Command::new("curl")
-            .args(["-L", "-o", zip_path.to_str().unwrap(), url])
-            .status()
-            .map_err(|e| format!("curl download failed: {}", e))?;
-        if !status.success() {
-            return Err("phpMyAdmin download failed".to_string());
-        }
-    } else {
-        return Err("curl not available; cannot download phpMyAdmin".to_string());
+    if dest_dir.join("index.php").is_file() {
+        return Ok(());
     }
 
-    // Extract zip (Windows PowerShell Expand-Archive or Linux unzip)
-    let os = detect_os();
-    match os {
-        OsKind::Windows => {
-            let status = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!(
-                        "Expand-Archive -Path '{}' -DestinationDir '{}' -Force",
-                        zip_path.display(),
-                        dest_dir.display()
-                    ),
-                ])
-                .status()
-                .map_err(|e| format!("extract failed: {}", e))?;
-            if !status.success() {
-                return Err("phpMyAdmin extract failed".to_string());
-            }
-        }
-        OsKind::Linux => {
-            let status = Command::new("unzip")
-                .args(["-o", zip_path.to_str().unwrap(), "-d", dest_dir.to_str().unwrap()])
-                .status()
-                .map_err(|e| format!("unzip failed: {}", e))?;
-            if !status.success() {
-                return Err("phpMyAdmin extract failed".to_string());
-            }
-        }
-        _ => return Err("Unsupported OS for extraction".to_string()),
-    }
-
-    // Clean up zip
-    let _ = fs::remove_file(&zip_path);
-
-    // The zip extracts a subfolder; move contents up if needed
-    let entries: Vec<PathBuf> = fs::read_dir(dest_dir)
-        .map_err(|e| format!("read pma dir failed: {}", e))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    if entries.len() == 1 && entries[0].is_dir() {
-        let sub = &entries[0];
-        for entry in fs::read_dir(sub).map_err(|e| format!("read subdir failed: {}", e))? {
-            let entry = entry.map_err(|e| format!("entry failed: {}", e))?;
-            let src = entry.path();
-            let dst = dest_dir.join(entry.file_name());
-            let _ = fs::rename(&src, &dst);
-        }
-        let _ = fs::remove_dir_all(sub);
-    }
-
-    Ok(())
+    Err(format!(
+        "phpMyAdmin installed via package manager but index.php not found at {}",
+        dest_dir.display()
+    ))
 }
 
 /// Write phpMyAdmin config.inc.php.
@@ -647,8 +510,6 @@ pub fn write_pma_config(
         fs::create_dir_all(parent)
             .map_err(|e| format!("create pma config dir failed: {}", e))?;
     }
-    let _content = generate_pma_config(config_path.parent().and_then(|p| p.to_str()).unwrap_or("."), mysql_host, mysql_port, blowfish_secret);
-    // Note: generate_pma_config takes pma_dir for display only; content does not depend on it.
     let content = generate_pma_config(".", mysql_host, mysql_port, blowfish_secret);
     fs::write(config_path, &content)
         .map_err(|e| format!("write pma config failed: {}", e))?;
@@ -737,7 +598,7 @@ pub fn provision_service(
         "phpmyadmin" => {
             let pma_dir = install_path
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| default_pma_root_windows().unwrap_or_else(|| PathBuf::from("phpmyadmin")));
+                .unwrap_or_else(|| PathBuf::from("phpmyadmin"));
             install_phpmyadmin(&pma_dir)?;
 
             let config_path = pma_dir.join("config.inc.php");
@@ -748,7 +609,7 @@ pub fn provision_service(
                 id: uuid::Uuid::new_v4().to_string(),
                 name: name.to_string(),
                 r#type: r#type.to_string(),
-                version: Some("5.2.1".to_string()),
+                version: Some("latest".to_string()),
                 install_path: Some(pma_dir.to_string_lossy().to_string()),
                 config_path: Some(config_path.to_string_lossy().to_string()),
                 port: Some(port),
