@@ -46,8 +46,8 @@ pub struct PanelDbProvider {
 }
 
 impl PanelDbProvider {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self { db: PanelDb::open(&std::path::PathBuf::from("larva-panel.db"))? })
+    pub fn new(db_path: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self { db: PanelDb::open(&std::path::PathBuf::from(db_path))? })
     }
 }
 
@@ -74,25 +74,26 @@ impl DbProvider for PanelDbProvider {
     }
 }
 
-/// Start the panel server on the given address (no hot-reload callback).
-pub async fn start(addr: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    start_with_reloader(addr, None).await
+pub async fn start(addr: &str, db_path: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    start_with_reloader(addr, None, db_path).await
 }
 
 /// Start the panel server with an optional virtual-host hot-reload callback.
 pub async fn start_with_reloader(
     addr: &str,
     reloader: Option<Arc<dyn VHostReloader>>,
+    db_path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    start_with_reloader_and_workers(addr, reloader, None).await
+    start_with_reloader_and_workers(addr, reloader, None, db_path).await
 }
 
 pub async fn start_with_reloader_and_workers(
     addr: &str,
     reloader: Option<Arc<dyn VHostReloader>>,
     worker_provider: Option<Arc<dyn WorkerProvider>>,
+    db_path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    start_with_reloader_workers_db(addr, reloader, worker_provider, None).await
+    start_with_reloader_workers_db(addr, reloader, worker_provider, None, db_path).await
 }
 
 pub async fn start_with_reloader_workers_db(
@@ -100,8 +101,9 @@ pub async fn start_with_reloader_workers_db(
     reloader: Option<Arc<dyn VHostReloader>>,
     worker_provider: Option<Arc<dyn WorkerProvider>>,
     db_provider: Option<Arc<dyn DbProvider>>,
+    db_path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    start_with_all(addr, reloader, worker_provider, db_provider, None).await
+    start_with_all(addr, reloader, worker_provider, db_provider, None, db_path).await
 }
 
 pub async fn start_with_all(
@@ -110,9 +112,10 @@ pub async fn start_with_all(
     worker_provider: Option<Arc<dyn WorkerProvider>>,
     db_provider: Option<Arc<dyn DbProvider>>,
     menu_provider: Option<Arc<dyn ModuleMenuProvider>>,
+    db_path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let socket_addr = addr.parse()?;
-    let db = PanelDb::open(&std::path::PathBuf::from("larva-panel.db"))?;
+    let db = PanelDb::open(&std::path::PathBuf::from(db_path))?;
     let state = PanelState::new(db, reloader, worker_provider, db_provider, menu_provider);
     state.run(socket_addr).await?;
     Ok(())

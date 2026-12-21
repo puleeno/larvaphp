@@ -34,7 +34,7 @@ fn main() -> ExitCode {
     };
 
     let result = rt.block_on(async {
-        larva_php_panel::start_with_all(&args.addr, None, None, None, None).await
+        larva_php_panel::start_with_all(&args.addr, None, None, None, None, &args.db).await
     });
 
     match result {
