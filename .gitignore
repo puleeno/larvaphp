@@ -14,3 +14,7 @@ CACHEDIR.TAG
 larva-panel.db
 larva-panel.db-shm
 larva-panel.db-wal
+
+# Installer build artifacts
+installer/*.exe
+installer/*.nsh
