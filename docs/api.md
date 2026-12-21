@@ -541,7 +541,7 @@ pub enum StopReason { Crash, Restart, BootFailure }
 ## Version
 
 ```rust
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");  // "1.13.5"
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");  // "1.15.0"
 pub const SERVER_HEADER: &str = "LarvaPHP";
 pub const DEFAULT_DOCUMENT_ROOT: &str = "public";
 pub const DEFAULT_WATCH_PATTERN: &str = "./**/*.{env,php,twig,yaml,yml}";

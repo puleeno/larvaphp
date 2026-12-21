@@ -95,9 +95,9 @@ export PHP_INCLUDES="$(php-config --includes)"
 
 ```bash
 cargo build --release -p larva-php --bin larva-php \
-  --features embedded,http3,acme,mercure
+  --features embedded,http3,acme,mercure,tls
 
-cargo test --lib --features embedded,http3,acme,mercure
+cargo test --lib --features embedded,http3,acme,mercure,tls
 ```
 
 The binary is written to `target/release/larva-php`.
@@ -122,7 +122,7 @@ conflicts with BoringSSL's static library in the same link.
 
 ```bash
 ./target/release/larva-php --version
-# LarvaPHP 1.13.5
+# LarvaPHP 1.15.0
 # PHP 8.3.33
 
 readelf -d target/release/larva-php | grep -E 'RUNPATH|libphp'

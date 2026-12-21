@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.13.5"
+version = "1.15.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/larva-php/larva-php"
@@ -53,3 +53,5 @@ rusqlite = { version = "0.33", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
+hmac = "0.12"
+sha2 = "0.10"

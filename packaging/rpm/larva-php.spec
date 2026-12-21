@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           larva-php
-Version:        1.13.5
+Version:        1.15.0
 Release:        1%{?dist}
 Summary:        A modern PHP application server written in Rust
 
@@ -34,5 +34,5 @@ install -D -m 0755 target/release/larva-php %{buildroot}%{_bindir}/larva-php
 %license LICENSE
 
 %changelog
-* Wed Nov 20 2026 LarvaPHP Contributors <dev@larva-php.local> - 1.13.5-1
+* Wed Nov 20 2026 LarvaPHP Contributors <dev@larva-php.local> - 1.15.0-1
 - Initial RPM package.

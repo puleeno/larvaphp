@@ -8,13 +8,13 @@ Hot reload is enabled by default via the `watcher` feature:
 
 ```toml
 [dependencies]
-larva-php = { version = "1.13.5", features = ["watcher"] }
+larva-php = { version = "1.15.0", features = ["watcher"] }
 ```
 
 To disable:
 
 ```toml
-larva-php = { version = "1.13.5", default-features = false, features = ["mercure"] }
+larva-php = { version = "1.15.0", default-features = false, features = ["mercure"] }
 ```
 
 ## How It Works

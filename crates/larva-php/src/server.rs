@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH, Instant};
+use std::time::{SystemTime, UNIX_EPOCH, Instant};
 use std::io::Write;
 use bytes::Bytes;
 use flate2::{write::GzEncoder, Compression};
@@ -24,16 +24,35 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use dashmap::DashMap;
 
+use crate::config::{ServerConfig, LitespeedCacheConfig};
 use crate::context::{PhpContext, RequestOption};
 use crate::edge_cache::{CachedPage, EdgeCache};
 use crate::env::PreparedEnv;
 use crate::error_page;
 use crate::errors::{Error, Result};
+use crate::litespeed_cache::{
+    CacheControlHeader, ConfigurablePolicy, PhpContextAdapter,
+    ResponseBuilder, TagManager, VaryManager,
+};
 use crate::worker::Worker;
 use tracing::{error, info, Level};
 
 /// HTTP/3 UDP port (0 = HTTP/3 disabled). Set once at startup.
 static H3_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Body type used by the TCP connection service.
+///
+/// PHP and static-file responses are fully buffered ([`Full`]), but proxied
+/// responses must be streamed so that Server-Sent Events and large downloads
+/// do not stall waiting for the upstream connection to close. Boxing lets both
+/// share one `service_fn` return type.
+pub type HttpResponseBody =
+    http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// Adapt a buffered response to [`HttpResponseBody`].
+pub fn box_full_response(resp: Response<Full<Bytes>>) -> Response<HttpResponseBody> {
+    resp.map(|body| body.map_err(|never| match never {}).boxed())
+}
 
 /// A connection accepted by the TCP listener, optionally wrapped in TLS.
 /// This lets the request handler stay identical for plain HTTP and HTTPS.
@@ -171,6 +190,19 @@ pub struct Server {
     pub edge_cache: Arc<EdgeCache>,
     /// Optional .htaccess rewrite rules loaded from document root.
     pub htaccess: Option<Arc<crate::config::RewriteMiddleware>>,
+    /// Optional reverse-proxy routes (matched by request Host).
+    #[cfg(feature = "proxy")]
+    pub proxy: Option<Arc<crate::proxy::ProxyTable>>,
+    /// LiteSpeed Cache configuration for LSCWP compatibility.
+    pub litespeed_cache: LitespeedCacheConfig,
+    /// Compiled cache policy (built from config).
+    pub cache_policy: Option<Arc<dyn crate::litespeed_cache::CachePolicy>>,
+    /// Vary manager for cache differentiation.
+    pub vary_manager: Arc<tokio::sync::Mutex<VaryManager>>,
+    /// Tag manager for X-LiteSpeed-Tag header.
+    pub tag_manager: Arc<tokio::sync::Mutex<TagManager>>,
+    /// Cache control header decorator.
+    pub cache_decorator: Option<Arc<CacheControlHeader>>,
 }
 
 /// Cached file metadata (nginx open_file_cache equivalent).
@@ -461,7 +493,92 @@ impl Server {
             acme_challenge_dir: None,
             htaccess: crate::config::RewriteMiddleware::from_root_htaccess(&abs_root).map(Arc::new),
             edge_cache: Arc::new(EdgeCache::new(&abs_root)),
+            #[cfg(feature = "proxy")]
+            proxy: None,
+            litespeed_cache: LitespeedCacheConfig::default(),
+            cache_policy: None,
+            vary_manager: Arc::new(tokio::sync::Mutex::new(VaryManager::new())),
+            tag_manager: Arc::new(tokio::sync::Mutex::new(TagManager::new())),
+            cache_decorator: None,
         })
+    }
+
+    /// Returns a custom error document response for the given status code, if
+    /// configured via `ErrorDocument` in `.htaccess`. Returns None if no custom
+    /// document is configured or the file doesn't exist.
+    pub fn custom_error_parts(&self, status: u16) -> Option<(hyper::StatusCode, Vec<(String, String)>, Vec<u8>)> {
+        self.htaccess
+            .as_ref()
+            .and_then(|ht| ht.serve_error_document(status, &self.root))
+    }
+
+    /// Create a server from a ServerConfig.
+    pub fn from_config(config: &ServerConfig) -> Result<Self> {
+        let mut server = Self::new(&config.root.to_string_lossy())?;
+        server.name = config.server_name.clone();
+        server.split_path = config.split_path.clone();
+        server.env = config.env.clone();
+        server.max_body_size = config.max_body_size;
+        server.litespeed_cache = config.litespeed_cache.clone();
+        server.htaccess = crate::config::RewriteMiddleware::from_root_htaccess(&config.root.to_string_lossy()).map(Arc::new);
+        server.edge_cache = Arc::new(EdgeCache::new(&config.root.to_string_lossy()));
+        server.rate_limiter = RateLimiter::new(config.rate_limit.clone());
+        server.init_cache_policy();
+        Ok(server)
+    }
+
+    /// Initialize cache policy and decorator from litespeed_cache config.
+    pub fn init_cache_policy(&mut self) {
+        if !self.litespeed_cache.enabled {
+            return;
+        }
+
+        // Build ConfigurablePolicy from litespeed_cache config
+        let policy = Arc::new(ConfigurablePolicy {
+            cache_ttl_pub: self.litespeed_cache.cache_ttl_pub,
+            cache_ttl_priv: self.litespeed_cache.cache_ttl_priv,
+            cache_ttl_frontpage: self.litespeed_cache.cache_ttl_frontpage,
+            cache_ttl_feed: self.litespeed_cache.cache_ttl_feed,
+            cache_ttl_rest: self.litespeed_cache.cache_ttl_rest,
+            exclude_paths: self.litespeed_cache.exclude_paths.clone(),
+            exclude_cookies: self.litespeed_cache.exclude_cookies.clone(),
+            exclude_qs: self.litespeed_cache.exclude_qs.clone(),
+            exclude_user_agents: self.litespeed_cache.exclude_user_agents.clone(),
+            force_public_uris: self.litespeed_cache.force_public_uris.clone(),
+            force_cache_uris: self.litespeed_cache.force_cache_uris.clone(),
+            cache_mobile: self.litespeed_cache.cache_mobile,
+            mobile_rules: self.litespeed_cache.mobile_rules.clone(),
+            cache_exc_roles: self.litespeed_cache.cache_exc_roles.clone(),
+        });
+
+        // Initialize vary manager with configured vary cookies/headers
+        let mut vary = VaryManager::new();
+        for cookie in &self.litespeed_cache.vary_cookies {
+            vary.add_cookie(cookie.clone());
+        }
+        for header in &self.litespeed_cache.vary_headers {
+            vary.add_header(header.clone());
+        }
+
+        // Clone vary for the manager before moving into decorator
+        let vary_for_manager = vary.clone();
+
+        // Create decorator
+        let decorator = Arc::new(CacheControlHeader::new(
+            policy.clone(),
+            vary,
+            TagManager::new(),
+            crate::litespeed_cache::EsiProcessor::new(
+                self.litespeed_cache.enable_esi,
+                self.litespeed_cache.enable_esi_for_non_ls,
+            ),
+            Arc::new(crate::litespeed_cache::MemoryPurgeSink::default()),
+        ));
+
+        self.cache_policy = Some(policy);
+        // Re-initialize vary_manager with the new config
+        *self.vary_manager.try_lock().unwrap() = vary_for_manager;
+        self.cache_decorator = Some(decorator);
     }
 
     /// Create a fallback server (used when no server is registered).
@@ -488,7 +605,20 @@ impl Server {
             acme_challenge_dir: None,
             htaccess: None,
             edge_cache: Arc::new(EdgeCache::new("")),
+            #[cfg(feature = "proxy")]
+            proxy: None,
+            litespeed_cache: LitespeedCacheConfig::default(),
+            cache_policy: None,
+            vary_manager: Arc::new(tokio::sync::Mutex::new(VaryManager::new())),
+            tag_manager: Arc::new(tokio::sync::Mutex::new(TagManager::new())),
+            cache_decorator: None,
         }
+    }
+
+    /// Install reverse-proxy routes for this server (matched by Host).
+    #[cfg(feature = "proxy")]
+    pub fn set_proxy(&mut self, proxy: Arc<crate::proxy::ProxyTable>) {
+        self.proxy = Some(proxy);
     }
 
     /// Set PHP configuration overrides (applied as `-d key=value` to php-cgi).
@@ -808,6 +938,9 @@ impl Server {
             match alt {
                 Some(ref p) if std::path::Path::new(p).exists() => alt.unwrap(),
                 _ => {
+                    if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                        return Ok(build_response(status, headers, Bytes::from(body)));
+                    }
                     return Ok(error_page_response(
                         StatusCode::NOT_FOUND,
                         req.method().as_str(),
@@ -854,6 +987,9 @@ impl Server {
                 }
             }
             // No robots.txt — fall through to 404.
+            if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                return Ok(build_response(status, headers, Bytes::from(body)));
+            }
             return Ok(error_page_response(
                 StatusCode::NOT_FOUND,
                 req.method().as_str(),
@@ -901,6 +1037,56 @@ impl Server {
             return Ok(build_response(status_code, headers, Bytes::from(body)));
         }
         let headers = strip_app_error_header(headers);
+        let (headers, body_bytes) = gzip_dynamic_response(
+            ctx.request_method.as_str(),
+            accepts_gzip,
+            headers,
+            body_bytes,
+        );
+
+        // Convert body to string for ESI processing
+        let mut body_string = String::from_utf8_lossy(&body_bytes).to_string();
+
+        // Handle LiteSpeed Cache protocol
+        let is_litespeed_server = true; // We are LiteSpeed-compatible
+        let mut final_headers = headers;
+
+        // Check for X-LiteSpeed-Purge request header
+        if let Some(purge_header) = ctx.env.iter().find_map(|(k, v)| {
+            let key = String::from_utf8_lossy(k);
+            if key.eq_ignore_ascii_case("http_x_litespeed_purge") {
+                Some(String::from_utf8_lossy(v).to_string())
+            } else {
+                None
+            }
+        }) {
+            if let Some(decorator) = &self.cache_decorator {
+                decorator.handle_purge_header(&purge_header);
+            }
+        }
+
+        // Apply cache control headers if decorator is available
+        if let Some(decorator) = &self.cache_decorator {
+            let mut response_builder = ResponseBuilder::new();
+            response_builder.set_status(status_code.as_u16());
+            for (name, value) in &final_headers {
+                response_builder.add_header(name, value);
+            }
+            response_builder.set_body(body_string.clone());
+
+            let _cache_control = decorator.apply(&ctx, &mut response_builder);
+
+            // Process body for ESI
+            decorator.process_body(&mut body_string, is_litespeed_server);
+
+            // Extract updated headers from decorator
+            let response = response_builder.build();
+            for (name, value) in response.headers {
+                final_headers.push((name, value));
+            }
+
+            body_string = response.body;
+        }
 
         let mut builder = Response::builder()
             .status(status_code)
@@ -912,11 +1098,11 @@ impl Server {
             builder = builder.header("alt-svc", alt);
         }
 
-        for (name, value) in &headers {
+        for (name, value) in &final_headers {
             builder = builder.header(name, value);
         }
 
-        Ok(builder.body(Full::new(Bytes::from(body_bytes))).unwrap())
+        Ok(builder.body(Full::new(Bytes::from(body_string))).unwrap())
     }
 
     /// Handle a request represented as raw parts (method, uri, headers, body).
@@ -951,6 +1137,26 @@ impl Server {
                     let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
                     return Ok((sc, vec![("content-type".to_string(), "text/html; charset=UTF-8".to_string()), ("server".to_string(), "LarvaPHP".to_string())], body.into_bytes()));
                 }
+            }
+        }
+
+        // Reverse proxy: match on the request Host before WordPress handling.
+        #[cfg(feature = "proxy")]
+        if let Some(proxy) = self.proxy.as_ref() {
+            let authority = req_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("");
+            if let Some(route) = proxy.lookup(authority) {
+                return Ok(crate::proxy::handle_parts(
+                    route,
+                    method,
+                    uri,
+                    req_headers,
+                    body,
+                    "0.0.0.0",
+                ));
             }
         }
 // Serve robots.txt directly (bypass PHP/front-controller fallback).
@@ -997,9 +1203,14 @@ impl Server {
             match self.resolve_index_php(&request_uri) {
                 Some(p) if std::path::Path::new(&p).exists() => p,
                 _ => {
+                    if let Some((status, headers, body)) =
+                        self.custom_error_parts(StatusCode::NOT_FOUND.as_u16())
+                    {
+                        return Ok((status, headers, body));
+                    }
                     let (headers, body) =
                         error_page_parts(StatusCode::NOT_FOUND, method, vec![]);
-                    return Ok((StatusCode::NOT_FOUND, headers, body))
+                    return Ok((StatusCode::NOT_FOUND, headers, body));
                 }
             }
         } else {
@@ -1105,7 +1316,54 @@ impl Server {
         }
 
         let (headers, out_body) = maybe_error_page_parts(status, method, headers, out_body);
-        Ok((status, headers, body_vec_for_head(method, out_body)))
+        let accepts_gzip = req_headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("accept-encoding")
+                && value.to_ascii_lowercase().contains("gzip")
+        });
+        let (headers, out_body) =
+            gzip_dynamic_response(method, accepts_gzip, headers, out_body);
+
+        // Handle LiteSpeed Cache protocol for HTTP/3
+        let mut body_string = String::from_utf8_lossy(&out_body).to_string();
+        let mut final_headers = headers;
+
+        if let Some(decorator) = &self.cache_decorator {
+            let mut response_builder = ResponseBuilder::new();
+            response_builder.set_status(status.as_u16());
+            for (name, value) in &final_headers {
+                response_builder.add_header(name, value);
+            }
+            response_builder.set_body(body_string.clone());
+
+            // Build a minimal RequestContext for cache evaluation directly
+            let mut req_env = PreparedEnv::new();
+            for (k, v) in &ctx.env {
+                req_env.insert(k.clone(), v.clone());
+            }
+            let cache_ctx = PhpContextAdapter::adapt_from_parts(
+                method,
+                uri,
+                &ctx.server_name,
+                &ctx.server_port,
+                &ctx.https,
+                &req_env,
+            );
+
+            let _cache_control = decorator.apply_with_context(&cache_ctx, &mut response_builder);
+
+            // Process body for ESI
+            decorator.process_body(&mut body_string, true);
+
+            // Extract updated headers from decorator
+            let response = response_builder.build();
+            for (name, value) in response.headers {
+                final_headers.push((name, value));
+            }
+
+            body_string = response.body;
+        }
+
+        Ok((status, final_headers, body_string.into_bytes()))
     }
 
     /// Resolve the PHP script path from the request URI.
@@ -1259,32 +1517,10 @@ impl Server {
             let peer_addr = stream.peer_addr().map_err(|e| Error::Io(e))?;
 
             let vhosts = vhosts.clone();
+            let client_ip = peer_addr.ip().to_string();
 
             tokio::spawn(async move {
-                #[cfg(feature = "tls")]
-                let stream = if let Some(acceptor) = &tls_acceptor {
-                    match tokio::time::timeout(
-                        Duration::from_secs(10),
-                        acceptor.accept(stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(stream)) => ConnectionStream::Tls(stream),
-                        Ok(Err(e)) => {
-                            tracing::debug!("TLS handshake failed from {}: {}", peer_addr, e);
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::debug!("TLS handshake timed out from {}", peer_addr);
-                            return;
-                        }
-                    }
-                } else {
-                    ConnectionStream::Plain(stream)
-                };
-                #[cfg(not(feature = "tls"))]
                 let stream = ConnectionStream::Plain(stream);
-
                 let io = TokioIo::new(stream);
                 if let Err(err) = auto::Builder::new(hyper_util::rt::TokioExecutor::new())
                     .serve_connection(
@@ -1454,13 +1690,18 @@ impl Server {
                         .map(|e| e.to_string_lossy() != "php")
                         .unwrap_or(false);
                     if is_static {
-                        return Ok::<Response<Full<Bytes>>, hyper::Error>(
-                            error_page_response(
-                                StatusCode::NOT_FOUND,
-                                req.method().as_str(),
-                                vec![],
-                            ),
-                        );
+                        if let Some((status, headers, body)) = vhost.custom_error_parts(404) {
+                            let mut builder = Response::builder().status(status);
+                            for (name, value) in headers {
+                                builder = builder.header(name, value);
+                            }
+                            return Ok(builder.body(Full::new(Bytes::from(body))).unwrap());
+                        }
+                        return Ok::<Response<Full<Bytes>>, hyper::Error>(error_page_response(
+                            StatusCode::NOT_FOUND,
+                            req.method().as_str(),
+                            vec![],
+                        ));
                     }
                     resolve_index_php_static(&uri, &root)
                 }
@@ -1534,6 +1775,13 @@ impl Server {
         }
 
         let Some(path) = script_path else {
+            if let Some((status, headers, body)) = vhost.custom_error_parts(404) {
+                let mut builder = Response::builder().status(status);
+                for (name, value) in headers {
+                    builder = builder.header(name, value);
+                }
+                return Ok(builder.body(Full::new(Bytes::from(body))).unwrap());
+            }
             return Ok::<Response<Full<Bytes>>, hyper::Error>(error_page_response(
                 StatusCode::NOT_FOUND,
                 req.method().as_str(),
@@ -1551,12 +1799,14 @@ impl Server {
                     req.headers(),
                     &uri,
                 ) {
-                    Ok(response) => Ok(response),
-                    Err(_) => Ok(error_page_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        req.method().as_str(),
-                        vec![],
-                    )),
+                    Ok(response) => Ok::<Response<Full<Bytes>>, hyper::Error>(response),
+                    Err(_) => Ok::<Response<Full<Bytes>>, hyper::Error>(
+                        error_page_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            req.method().as_str(),
+                            vec![],
+                        ),
+                    ),
                 };
             }
         }
@@ -1785,6 +2035,12 @@ impl Server {
                                             );
                                         }
                                         let headers = strip_app_error_header(headers);
+                                        let (headers, body_bytes) = gzip_dynamic_response(
+                                            request_method.as_str(),
+                                            accepts_gzip,
+                                            headers,
+                                            body_bytes,
+                                        );
 
                                         let mut builder =
                                             Response::builder()
@@ -2003,7 +2259,7 @@ fn execute_php_cgi(
     params.push(("PHP_SELF".into(), script_name.clone()));
     params.push(("REDIRECT_STATUS".into(), "200".into()));
     params.push(("GATEWAY_INTERFACE".into(), "CGI/1.1".into()));
-    params.push(("SERVER_SOFTWARE".into(), "LarvaPHP/1.13.5 (FrankenPHP-compatible)".into()));
+    params.push(("SERVER_SOFTWARE".into(), "LarvaPHP/1.15.0 (FrankenPHP-compatible)".into()));
     // HTTP_HOST (Host header) so WordPress/URLs resolve to the right host.
     let http_host = if ctx.server_port.is_empty()
         || ctx.server_port == "80"
@@ -2796,6 +3052,68 @@ const GZIP_CACHE_MAX_ENTRIES: usize = 512;
 
 fn gzip_cache() -> &'static DashMap<String, CachedGzip> {
     GZIP_CACHE.get_or_init(DashMap::new)
+}
+
+/// Whether a response content type benefits from gzip. Mirrors the static
+/// file list (HTML/CSS/JS/JSON/XML/SVG/text) and also accepts charset params.
+fn is_compressible_content_type(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.starts_with("text/")
+        || ct.contains("javascript")
+        || ct.contains("json")
+        || ct.contains("xml")
+        || ct.contains("svg")
+        || ct.contains("html")
+}
+
+/// Gzip a dynamic (PHP/CGI) response body when the client accepts it.
+///
+/// Edge-cached pages and static files already had a compression path; dynamic
+/// WordPress responses (the homepage is ~200 KB of inline CSS/HTML) were sent
+/// uncompressed, which dominates mobile FCP. Bodies below 860 bytes are left
+/// alone: gzip framing would make them bigger.
+fn gzip_dynamic_response(
+    method: &str,
+    accepts_gzip: bool,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> (Vec<(String, String)>, Vec<u8>) {
+    if !accepts_gzip
+        || method.eq_ignore_ascii_case("HEAD")
+        || body.len() < 860
+        || headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+    {
+        return (headers, body);
+    }
+
+    let content_type = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    if !is_compressible_content_type(content_type) {
+        return (headers, body);
+    }
+
+    let Ok(compressed) = gzip_bytes(&body) else {
+        return (headers, body);
+    };
+    if compressed.len() >= body.len() {
+        return (headers, body);
+    }
+
+    let mut headers = headers;
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+    headers.push(("content-encoding".to_string(), "gzip".to_string()));
+    headers.push(("vary".to_string(), "Accept-Encoding".to_string()));
+    headers.push((
+        "content-length".to_string(),
+        compressed.len().to_string(),
+    ));
+
+    (headers, compressed.to_vec())
 }
 
 fn gzip_bytes(data: &[u8]) -> Result<Bytes> {
@@ -3611,6 +3929,71 @@ mod tests {
         assert!(s.starts_with("C:") || s.starts_with("c:"));
         assert!(s.contains("www"));
         assert!(s.contains("index.php"));
+    }
+
+    // === gzip_dynamic_response tests ===
+
+    fn html_headers() -> Vec<(String, String)> {
+        vec![
+            (
+                "content-type".to_string(),
+                "text/html; charset=UTF-8".to_string(),
+            ),
+            ("content-length".to_string(), "9999".to_string()),
+        ]
+    }
+
+    #[test]
+    fn dynamic_html_is_gzipped() {
+        let body = vec![b'a'; 4096];
+        let (headers, out) =
+            gzip_dynamic_response("GET", true, html_headers(), body.clone());
+
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("content-encoding") && v == "gzip"));
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("vary") && v == "Accept-Encoding"));
+        let len = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.parse::<usize>().unwrap())
+            .unwrap();
+        assert_eq!(len, out.len());
+        assert!(out.len() < body.len());
+    }
+
+    #[test]
+    fn dynamic_gzip_skips_when_not_accepted_head_or_small() {
+        let body = vec![b'a'; 4096];
+
+        let (h, out) = gzip_dynamic_response("GET", false, html_headers(), body.clone());
+        assert_eq!(out, body);
+        assert!(h
+            .iter()
+            .all(|(n, _)| !n.eq_ignore_ascii_case("content-encoding")));
+
+        let (h, out) = gzip_dynamic_response("HEAD", true, html_headers(), body.clone());
+        assert_eq!(out, body);
+        assert!(h
+            .iter()
+            .all(|(n, _)| !n.eq_ignore_ascii_case("content-encoding")));
+
+        let small = vec![b'a'; 100];
+        let (_, out) = gzip_dynamic_response("GET", true, html_headers(), small.clone());
+        assert_eq!(out, small);
+    }
+
+    #[test]
+    fn dynamic_gzip_skips_binary_content() {
+        let headers = vec![("content-type".to_string(), "image/jpeg".to_string())];
+        let body = vec![0u8; 4096];
+        let (headers, out) = gzip_dynamic_response("GET", true, headers, body.clone());
+        assert_eq!(out, body);
+        assert!(headers
+            .iter()
+            .all(|(n, _)| !n.eq_ignore_ascii_case("content-encoding")));
     }
 
     // === parse_cgi_output tests ===

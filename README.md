@@ -65,6 +65,7 @@ larva-php/
 - **Worker mode**: Persistent PHP scripts for reduced overhead
 - **Prometheus metrics**: Built-in metrics collection
 - **Mercure support**: Real-time updates (optional feature)
+- **Reverse proxy**: Host-based routes with streamed responses (SSE) and per-request isolation
 - **Caddy module**: Run as a Caddy PHP module
 
 ## Quick Start
@@ -124,15 +125,17 @@ export PHP_LIB_DIR=/usr/lib
 export PHP_EMBED_LIB=php8.3
 export PHP_INCLUDES="$(php-config --includes)"
 cargo build --release -p larva-php --bin larva-php \
-  --features embedded,http3,acme,mercure
-cargo test --lib --features embedded,http3,acme,mercure
+  --features embedded,http3,acme,mercure,tls
+cargo test --lib --features embedded,http3,acme,mercure,tls
 ```
 
 `PHP_LIB_DIR` is embedded in the binary's RUNPATH, so the resulting binary runs
 without setting `LD_LIBRARY_PATH`.
 
 To run the all-feature release as a daemon, see
-[`docs/linux-daemon-service.md`](docs/linux-daemon-service.md). Ready-to-use
+[`docs/linux-daemon-service.md`](docs/linux-daemon-service.md). The canonical
+Linux install paths, permissions, upgrades and rollback are documented in
+[`docs/linux-install-layout.md`](docs/linux-install-layout.md). Ready-to-use
 systemd units and an env template live in
 [`deploy/systemd/`](deploy/systemd/).
 
@@ -237,6 +240,20 @@ if limiter.check("192.168.1.1") {
     // return HTTP 429
 }
 ```
+
+### Reverse Proxy
+
+Route a host to a local service. The proxied application owns its own
+authentication; cookies and `Authorization` are forwarded to it:
+
+```bash
+larva-php --root /var/www/site \
+  --proxy agents.example.com=http://127.0.0.1:2095
+```
+
+Proxied responses are streamed (including SSE). See
+[`docs/reverse-proxy.md`](docs/reverse-proxy.md) for forwarding and HTTP/3
+limitations.
 
 ## Hot Reload
 

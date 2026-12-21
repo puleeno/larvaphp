@@ -48,7 +48,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -148,7 +148,7 @@ impl AcmeClient {
         );
 
         let http = Client::builder()
-            .user_agent("LarvaPHP/1.13.5 (https://larvaphp.dev)")
+            .user_agent("LarvaPHP/1.15.0 (https://larvaphp.dev)")
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::Acme(format!("build http client: {}", e)))?;
@@ -960,6 +960,47 @@ impl AcmeClient {
         if self.is_near_expiry()? {
             return Ok(false);
         }
+        // An unexpired certificate is useless if the operator added a new
+        // domain (for example a reverse-proxied subdomain). Reissue when any
+        // configured name is missing from the certificate's SANs.
+        if !self.cert_covers_domains()? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Check every configured domain against the certificate's names.
+    fn cert_covers_domains(&self) -> Result<bool> {
+        if self.config.domains.is_empty() {
+            return Ok(true);
+        }
+        let cert_path = self.config.cert_dir.join(CERT_FILENAME);
+        for domain in &self.config.domains {
+            let output = Command::new("openssl")
+                .args([
+                    "x509",
+                    "-in",
+                    cert_path.to_str().unwrap(),
+                    "-noout",
+                    "-checkhost",
+                    domain,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|e| Error::Acme(format!("openssl x509 -checkhost: {}", e)))?;
+            // OpenSSL 3.0 exits with status 0 even when the hostname does not
+            // match (`Hostname … does NOT match certificate`), so the exit
+            // status alone is not sufficient; read the diagnostic instead.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || !stdout.contains("does match certificate") {
+                tracing::info!(
+                    "certificate does not cover {}; requesting a new certificate",
+                    domain
+                );
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -1107,5 +1148,55 @@ mod tests {
     fn decode_hex_odd_length_errors() {
         assert!(AcmeClient::decode_hex("dead").is_ok());
         assert!(AcmeClient::decode_hex("dea").is_err());
+    }
+
+    #[test]
+    fn cert_coverage_detects_missing_san() {
+        // OpenSSL 3.0 returns exit status 0 for `openssl x509 -checkhost` even
+        // when the name does not match, so coverage has to come from the
+        // diagnostic output rather than the exit code.
+        let dir = std::env::temp_dir().join(format!("larva-acme-san-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                dir.join("key.pem").to_str().unwrap(),
+                "-out",
+                dir.join("cert.pem").to_str().unwrap(),
+                "-days",
+                "2",
+                "-subj",
+                "/CN=example.com",
+                "-addext",
+                "subjectAltName=DNS:example.com",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // Skip when the local OpenSSL cannot generate a throwaway cert.
+        let Ok(status) = status else { return };
+        if !status.success() {
+            return;
+        }
+
+        let config = AcmeConfig {
+            email: "test@example.com".into(),
+            domains: vec!["example.com".into()],
+            cert_dir: dir.clone(),
+            challenge_dir: dir.join("challenges"),
+            staging: true,
+            renew_days: 30,
+        };
+        let mut client = AcmeClient::new(config).unwrap();
+        assert!(client.cert_covers_domains().unwrap());
+        client.config.domains.push("agents.example.com".into());
+        assert!(!client.cert_covers_domains().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

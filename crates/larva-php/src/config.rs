@@ -33,6 +33,97 @@ use crate::server::RateLimitConfig;
 // Internal server configuration (Flyweight + Adapter target)
 // ============================================================================
 
+/// LiteSpeed Cache configuration for LSCWP compatibility.
+#[derive(Debug, Clone)]
+pub struct LitespeedCacheConfig {
+    /// Enable LiteSpeed Cache protocol support
+    pub enabled: bool,
+    /// Enable ESI (Edge Side Includes) processing
+    pub enable_esi: bool,
+    /// Enable ESI for non-LiteSpeed servers (render as comments)
+    pub enable_esi_for_non_ls: bool,
+    /// Public cache TTL in seconds
+    pub cache_ttl_pub: u64,
+    /// Private cache TTL in seconds (logged-in users)
+    pub cache_ttl_priv: u64,
+    /// Front page cache TTL in seconds
+    pub cache_ttl_frontpage: u64,
+    /// Feed cache TTL in seconds
+    pub cache_ttl_feed: u64,
+    /// REST API cache TTL in seconds
+    pub cache_ttl_rest: u64,
+    /// Paths to exclude from caching
+    pub exclude_paths: Vec<String>,
+    /// Cookies that trigger private/no-cache (supports * wildcard suffix)
+    pub exclude_cookies: Vec<String>,
+    /// Query string parameters that trigger no-cache
+    pub exclude_qs: Vec<String>,
+    /// User agent patterns to exclude from caching
+    pub exclude_user_agents: Vec<String>,
+    /// URI patterns to force public caching
+    pub force_public_uris: Vec<String>,
+    /// URI patterns to force caching
+    pub force_cache_uris: Vec<String>,
+    /// Enable mobile-specific caching
+    pub cache_mobile: bool,
+    /// Mobile user agent regex patterns
+    pub mobile_rules: Vec<String>,
+    /// Roles excluded from caching
+    pub cache_exc_roles: Vec<String>,
+    /// Vary cookies (supports * wildcard suffix)
+    pub vary_cookies: Vec<String>,
+    /// Vary headers
+    pub vary_headers: Vec<String>,
+}
+
+impl Default for LitespeedCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            enable_esi: true,
+            enable_esi_for_non_ls: true,
+            cache_ttl_pub: 3600,
+            cache_ttl_priv: 1800,
+            cache_ttl_frontpage: 7200,
+            cache_ttl_feed: 3600,
+            cache_ttl_rest: 3600,
+            exclude_paths: vec![
+                "/wp-admin".into(),
+                "/wp-login.php".into(),
+                "/wp-cron.php".into(),
+                "/wp-json".into(),
+                "/xmlrpc.php".into(),
+                "/cart".into(),
+                "/checkout".into(),
+                "/my-account".into(),
+            ],
+            exclude_cookies: vec![
+                "wordpress_logged_in_*".into(),
+                "woocommerce_items_in_cart".into(),
+                "woocommerce_cart_hash".into(),
+                "wp_woocommerce_session_*".into(),
+                "comment_author_*".into(),
+            ],
+            exclude_qs: vec![
+                "mode".into(),
+                "preview".into(),
+                "customize_changeset_uuid".into(),
+                "add-to-cart".into(),
+                "wc-ajax".into(),
+                "rest_route".into(),
+            ],
+            exclude_user_agents: vec![],
+            force_public_uris: vec![],
+            force_cache_uris: vec![],
+            cache_mobile: true,
+            mobile_rules: vec![],
+            cache_exc_roles: vec![],
+            vary_cookies: vec!["wordpress_logged_in_*".into()],
+            vary_headers: vec!["Accept-Language".into(), "Accept-Encoding".into()],
+        }
+    }
+}
+
 /// Canonical server configuration shared across all request handlers.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -56,6 +147,8 @@ pub struct ServerConfig {
     pub middleware: Arc<MiddlewareChain>,
     /// Additional server aliases
     pub server_aliases: Vec<String>,
+    /// LiteSpeed Cache configuration for LSCWP compatibility
+    pub litespeed_cache: LitespeedCacheConfig,
 }
 
 impl Default for ServerConfig {
@@ -71,6 +164,7 @@ impl Default for ServerConfig {
             request_body_timeout: None,
             middleware: Arc::new(MiddlewareChain::new()),
             server_aliases: Vec::new(),
+            litespeed_cache: LitespeedCacheConfig::default(),
         }
     }
 }
@@ -376,6 +470,101 @@ impl ServerConfigBuilder {
         self
     }
 
+    pub fn litespeed_cache_enabled(mut self, enabled: bool) -> Self {
+        self.config.litespeed_cache.enabled = enabled;
+        self
+    }
+
+    pub fn litespeed_cache_esi(mut self, enabled: bool) -> Self {
+        self.config.litespeed_cache.enable_esi = enabled;
+        self
+    }
+
+    pub fn litespeed_cache_esi_non_ls(mut self, enabled: bool) -> Self {
+        self.config.litespeed_cache.enable_esi_for_non_ls = enabled;
+        self
+    }
+
+    pub fn litespeed_cache_ttl_pub(mut self, ttl: u64) -> Self {
+        self.config.litespeed_cache.cache_ttl_pub = ttl;
+        self
+    }
+
+    pub fn litespeed_cache_ttl_priv(mut self, ttl: u64) -> Self {
+        self.config.litespeed_cache.cache_ttl_priv = ttl;
+        self
+    }
+
+    pub fn litespeed_cache_ttl_frontpage(mut self, ttl: u64) -> Self {
+        self.config.litespeed_cache.cache_ttl_frontpage = ttl;
+        self
+    }
+
+    pub fn litespeed_cache_ttl_feed(mut self, ttl: u64) -> Self {
+        self.config.litespeed_cache.cache_ttl_feed = ttl;
+        self
+    }
+
+    pub fn litespeed_cache_ttl_rest(mut self, ttl: u64) -> Self {
+        self.config.litespeed_cache.cache_ttl_rest = ttl;
+        self
+    }
+
+    pub fn litespeed_cache_exclude_paths(mut self, paths: Vec<String>) -> Self {
+        self.config.litespeed_cache.exclude_paths = paths;
+        self
+    }
+
+    pub fn litespeed_cache_exclude_cookies(mut self, cookies: Vec<String>) -> Self {
+        self.config.litespeed_cache.exclude_cookies = cookies;
+        self
+    }
+
+    pub fn litespeed_cache_exclude_qs(mut self, qs: Vec<String>) -> Self {
+        self.config.litespeed_cache.exclude_qs = qs;
+        self
+    }
+
+    pub fn litespeed_cache_exclude_user_agents(mut self, uas: Vec<String>) -> Self {
+        self.config.litespeed_cache.exclude_user_agents = uas;
+        self
+    }
+
+    pub fn litespeed_cache_force_public_uris(mut self, uris: Vec<String>) -> Self {
+        self.config.litespeed_cache.force_public_uris = uris;
+        self
+    }
+
+    pub fn litespeed_cache_force_cache_uris(mut self, uris: Vec<String>) -> Self {
+        self.config.litespeed_cache.force_cache_uris = uris;
+        self
+    }
+
+    pub fn litespeed_cache_mobile(mut self, enabled: bool) -> Self {
+        self.config.litespeed_cache.cache_mobile = enabled;
+        self
+    }
+
+    pub fn litespeed_cache_mobile_rules(mut self, rules: Vec<String>) -> Self {
+        self.config.litespeed_cache.mobile_rules = rules;
+        self
+    }
+
+    pub fn litespeed_cache_exc_roles(mut self, roles: Vec<String>) -> Self {
+        self.config.litespeed_cache.cache_exc_roles = roles;
+        self
+    }
+
+    pub fn litespeed_cache_vary_cookies(mut self, cookies: Vec<String>) -> Self {
+        self.config.litespeed_cache.vary_cookies = cookies;
+        self
+    }
+
+    pub fn litespeed_cache_vary_headers(mut self, headers: Vec<String>) -> Self {
+        self.config.litespeed_cache.vary_headers = headers;
+        self
+    }
+
     pub fn build(self) -> ServerConfig {
         self.config
     }
@@ -514,6 +703,7 @@ struct HtaccessRule {
 
 pub struct RewriteMiddleware {
     rules: Arc<[HtaccessRule]>,
+    error_documents: HashMap<u16, String>,
 }
 
 impl RewriteMiddleware {
@@ -527,7 +717,10 @@ impl RewriteMiddleware {
                 flag: r.flag,
             })
             .collect();
-        Self { rules }
+        Self {
+            rules,
+            error_documents: HashMap::new(),
+        }
     }
 
     pub fn from_htaccess(content: &str) -> Result<Self> {
@@ -538,6 +731,7 @@ impl RewriteMiddleware {
         let mut rules = Vec::new();
         let mut pending_conds: Vec<RewriteCond> = Vec::new();
         let mut rewrite_base = base.trim().to_string();
+        let mut error_documents: HashMap<u16, String> = HashMap::new();
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') { continue; }
@@ -588,12 +782,26 @@ impl RewriteMiddleware {
                 }
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("ErrorDocument ") {
+                let parts: Vec<&str> = rest.splitn(2, char::is_whitespace).collect();
+                if parts.len() >= 2 {
+                    let status_code: u16 = parts[0].parse().unwrap_or(0);
+                    let path = parts[1].trim().to_string();
+                    if status_code > 0 && !path.is_empty() {
+                        error_documents.insert(status_code, path);
+                    }
+                }
+                continue;
+            }
             // non-rule line resets pending conds in simple parser
             if !line.starts_with("Rewrite") {
                 pending_conds.clear();
             }
         }
-        Ok(Self { rules: rules.into_iter().collect() })
+        Ok(Self {
+            rules: rules.into_iter().collect(),
+            error_documents,
+        })
     }
 }
 
@@ -656,6 +864,12 @@ impl Middleware for RewriteMiddleware {
 }
 
 impl RewriteMiddleware {
+    /// Returns the custom error document path for a given status code, if configured.
+    /// e.g. `ErrorDocument 404 /custom-404.php` => Some("/custom-404.php")
+    pub fn error_document(&self, status: u16) -> Option<&str> {
+        self.error_documents.get(&status).map(|s| s.as_str())
+    }
+
     pub fn apply_path(&self, uri: &str, headers: &[(String, String)], root: &str) -> Option<String> {
         let path = uri.split('?').next().unwrap_or(uri).to_string();
         let query = uri.split_once('?').map(|(_, q)| q.to_string());
@@ -676,6 +890,32 @@ impl RewriteMiddleware {
             }
         }
         None
+    }
+
+    /// Serve a custom error document file from disk, relative to the document root.
+    /// Returns (status, headers, body) if the file exists and can be read.
+    pub fn serve_error_document(
+        &self,
+        status: u16,
+        root: &str,
+    ) -> Option<(hyper::StatusCode, Vec<(String, String)>, Vec<u8>)> {
+        let path = self.error_document(status)?;
+        let full_path = if path.starts_with('/') {
+            std::path::Path::new(root).join(path.trim_start_matches('/'))
+        } else {
+            std::path::Path::new(root).join(path)
+        };
+        let content = std::fs::read_to_string(&full_path).ok()?;
+        let content_type = if full_path.extension().map(|e| e == "html").unwrap_or(false) {
+            "text/html; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        let mut headers = Vec::new();
+        headers.push(("content-type".to_string(), content_type.to_string()));
+        headers.push(("server".to_string(), "LarvaPHP".to_string()));
+        let code = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::NOT_FOUND);
+        Some((code, headers, content.into_bytes()))
     }
 
     pub fn from_root_htaccess(root: &str) -> Option<Self> {

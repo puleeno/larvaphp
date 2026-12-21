@@ -125,6 +125,11 @@ struct Args {
     #[arg(long = "panel", value_name = "PORT")]
     panel: Option<String>,
 
+    /// Reverse-proxy a host to an upstream (repeatable), e.g.
+    /// --proxy agents.example.com=http://127.0.0.1:2095
+    #[arg(long = "proxy", value_name = "DOMAIN=URL")]
+    proxy: Vec<String>,
+
     /// Show version information
     #[arg(short = 'v', long = "version")]
     version: bool,
@@ -240,6 +245,10 @@ fn print_usage(out: &mut dyn std::io::Write) {
         "  larva-php --php-ini key=value       Set a php.ini directive (repeatable)"
     );
     let _ = writeln!(out, "  larva-php --debug                   Enable debug logging");
+    let _ = writeln!(
+        out,
+        "  larva-php --proxy host=url          Proxy a host to an upstream (repeatable)"
+    );
     let _ = writeln!(
         out,
         "  larva-php --completion <shell>      Generate shell completion (bash|zsh|fish|powershell)"
@@ -470,6 +479,36 @@ fn main() -> ExitCode {
             server.set_php_ini(ini);
         }
 
+        // Reverse-proxy routes (matched by Host). Proxied applications own
+        // their authentication; LarvaPHP only forwards requests.
+        #[cfg(feature = "proxy")]
+        let mut proxy_table = None;
+        #[cfg(feature = "proxy")]
+        if !args.proxy.is_empty() {
+            let proxy_options = larva_php::proxy::ProxyOptions {
+                routes: args.proxy.clone(),
+            };
+            match larva_php::proxy::ProxyTable::from_options(&proxy_options) {
+                Ok(table) => {
+                    if !table.is_empty() {
+                        let table = std::sync::Arc::new(table);
+                        tracing::info!("reverse proxy: {:?}", table);
+                        server.set_proxy(table.clone());
+                        proxy_table = Some(table);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Proxy configuration error: {}", e);
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "proxy"))]
+        if !args.proxy.is_empty() {
+            eprintln!("--proxy requires building with --features proxy");
+            return ExitCode::from(1);
+        }
+
         server.activate();
 
         // Create DB provider early so Lua modules can use larva.db.
@@ -519,19 +558,102 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
 
-        // HTTP/3 (QUIC) needs a certificate. If --lets-encrypt is set, obtain
-        // a certificate via ACME first. The HTTP-01 challenge tokens are served
-        // from the challenge directory (default:
-        // <root>/.well-known/acme-challenge/), so the HTTP server must be
-        // reachable on port 80 for validation.
-        let (h3_cert, h3_key) = match (args.cert.clone(), args.key.clone()) {
-            (Some(c), Some(k)) => (c, k),
-            _ => {
-                let dir = std::env::temp_dir();
-                let c = dir.join("larva-php-cert.pem").to_string_lossy().to_string();
-                let k = dir.join("larva-php-key.pem").to_string_lossy().to_string();
-                (c, k)
+        // Direct TLS mode: LarvaPHP terminates TLS itself. A small HTTP
+        // listener is always started on port 80 so Let's Encrypt HTTP-01
+        // challenges work and plain HTTP requests redirect to HTTPS.
+        let challenge_dir = args
+            .acme_challenge_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&root).join(".well-known/acme-challenge"));
+        let use_tls = args.tls || args.lets_encrypt;
+        #[cfg(feature = "tls")]
+        if use_tls {
+            let http_addr = std::net::SocketAddr::new(addr.ip(), 80);
+            if let Err(e) =
+                larva_php::tls::spawn_http_challenge_server(http_addr, challenge_dir.clone())
+            {
+                eprintln!("Failed to start HTTP challenge/redirect server: {}", e);
+                return ExitCode::from(1);
             }
+        }
+        #[cfg(not(feature = "tls"))]
+        if use_tls {
+            eprintln!("--tls/--lets-encrypt requires building with --features tls");
+            return ExitCode::from(1);
+        }
+
+        let (tls_cert, tls_key) = if args.lets_encrypt {
+            if args.acme_email.is_none() || args.acme_domains.is_none() {
+                eprintln!("--lets-encrypt requires --acme-email and --acme-domains");
+                return ExitCode::from(1);
+            }
+            let email = args.acme_email.as_deref().unwrap();
+            let domains: Vec<String> = args
+                .acme_domains
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .collect();
+            if domains.is_empty() {
+                eprintln!("--acme-domains must not be empty");
+                return ExitCode::from(1);
+            }
+            let cert_dir = args
+                .acme_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(".larva-php")
+                        .join("letsencrypt")
+                });
+
+            #[cfg(feature = "acme")]
+            {
+                let acme_rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        eprintln!("failed to start ACME runtime: {}", e);
+                        return ExitCode::from(1);
+                    }
+                };
+                match acme_rt.block_on(obtain_lets_encrypt_certs(
+                    email,
+                    &domains,
+                    &cert_dir,
+                    &challenge_dir,
+                    args.acme_staging,
+                    args.acme_renew_days,
+                )) {
+                    Ok(result) => (
+                        result.fullchain_path.to_string_lossy().to_string(),
+                        result.key_path.to_string_lossy().to_string(),
+                    ),
+                    Err(e) => {
+                        eprintln!("Let's Encrypt certificate failed: {}", e);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            #[cfg(not(feature = "acme"))]
+            {
+                eprintln!("--lets-encrypt requires building with --features acme");
+                return ExitCode::from(1);
+            }
+        } else if let (Some(c), Some(k)) = (args.cert.clone(), args.key.clone()) {
+            (c, k)
+        } else if use_tls {
+            eprintln!("--tls requires --cert/--key or --lets-encrypt");
+            return ExitCode::from(1);
+        } else {
+            (String::new(), String::new())
         };
 
         #[cfg(feature = "http3")]
@@ -631,17 +753,22 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             } else {
-                (h3_cert.clone(), h3_key.clone())
+                (tls_cert.clone(), tls_key.clone())
             };
 
             let h3_addr = std::net::SocketAddr::new(addr.ip(), addr.port()).to_string();
             match larva_php::http3::ensure_cert(&le_cert, &le_key) {
                 Ok((cert, key)) => {
+                    let mut h3_server = larva_php::server::Server::new(&root).unwrap();
+                    #[cfg(feature = "proxy")]
+                    if let Some(ref table) = proxy_table {
+                        h3_server.set_proxy(table.clone());
+                    }
                     let h3 = larva_php::http3::Http3Server::new(
                         h3_addr.clone(),
                         cert,
                         key,
-                        std::sync::Arc::new(larva_php::server::Server::new(&root).unwrap()),
+                        std::sync::Arc::new(h3_server),
                     );
                     // Only advertise HTTP/3 when the operator explicitly asked
                     // for it (`--http3`). `--lets-encrypt` implicitly starts the

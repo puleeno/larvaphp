@@ -195,7 +195,7 @@ pub mod imp {
             ("SERVER_NAME", req.server_name.clone()),
             ("SERVER_PORT", req.server_port.clone()),
             ("SERVER_PROTOCOL", "HTTP/1.1".to_string()),
-            ("SERVER_SOFTWARE", "LarvaPHP/1.13.5 (FrankenPHP-compatible)".to_string()),
+            ("SERVER_SOFTWARE", "LarvaPHP/1.15.0 (FrankenPHP-compatible)".to_string()),
             ("GATEWAY_INTERFACE", "CGI/1.1".to_string()),
             ("SCRIPT_NAME", req.script_name.clone()),
             ("PHP_SELF", req.script_name.clone()),
