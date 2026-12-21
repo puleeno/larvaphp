@@ -47,6 +47,7 @@ pub mod runtime;
 pub mod scaling;
 pub mod server;
 pub mod thread;
+pub mod vhost_template;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod types;
@@ -68,6 +69,10 @@ pub use config::hot_reload::HotReloadManager;
 pub use config::{
     ConfigLoader, ConfigParser, Middleware, MiddlewareChain, RewriteMiddleware, RewriteRule,
     ServerConfig, ServerConfigBuilder,
+};
+pub use vhost_template::{
+    TemplateConfig, TemplateConfigBuilder, TemplateLoader, VHostTemplate,
+    register_template_config, get_template_config,
 };
 pub use completions::Shell;
 pub use errors::{Error, Result};

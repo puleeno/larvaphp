@@ -138,6 +138,84 @@ pub struct UpdateSetting {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VHostTemplate {
+    pub id: String,
+    pub name: String,
+    pub format: String,
+    pub content: String,
+    pub description: Option<String>,
+    pub is_builtin: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateVHostTemplate {
+    pub name: String,
+    pub format: String,
+    pub content: String,
+    pub description: Option<String>,
+    pub is_builtin: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateVHostTemplate {
+    pub name: Option<String>,
+    pub format: Option<String>,
+    pub content: Option<String>,
+    pub description: Option<String>,
+}
+
+// ============================================================================
+// Third-Party Services (MySQL, phpMyAdmin, ...)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThirdPartyService {
+    pub id: String,
+    pub name: String,
+    pub r#type: String,          // "mysql", "phpmyadmin", "postgres", "redis", ...
+    pub version: Option<String>,
+    pub install_path: Option<String>,
+    pub config_path: Option<String>,
+    pub port: Option<u16>,
+    pub status: String,          // "installed", "running", "stopped", "error", "not_installed"
+    pub is_managed: bool,        // panel manages install/config/service
+    pub config_content: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateThirdPartyService {
+    pub name: String,
+    pub r#type: String,
+    pub version: Option<String>,
+    pub install_path: Option<String>,
+    pub config_path: Option<String>,
+    pub port: Option<u16>,
+    pub is_managed: Option<bool>,
+    pub config_content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateThirdPartyService {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub install_path: Option<String>,
+    pub config_path: Option<String>,
+    pub port: Option<u16>,
+    pub status: Option<String>,
+    pub is_managed: Option<bool>,
+    pub config_content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ThirdPartyAction {
+    pub action: String, // "install", "start", "stop", "restart", "config", "uninstall"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub id: i64,
     pub user_id: Option<String>,

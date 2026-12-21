@@ -17,8 +17,11 @@ use crate::modules::file_manager::file_manager_routes;
 use crate::api::{
     Website, CreateWebsite, UpdateWebsite, SslCertificate, AcmeRequest,
     WorkerStatus, DashboardStats, User, CreateUser, LoginRequest, LoginResponse,
-    Setting, UpdateSetting, ApiResponse, api_json, api_err, short_id, now_iso,
+    Setting, UpdateSetting, VHostTemplate, CreateVHostTemplate, UpdateVHostTemplate,
+    ThirdPartyService, CreateThirdPartyService, UpdateThirdPartyService, ThirdPartyAction,
+    ApiResponse, api_json, api_err, short_id, now_iso,
 };
+use crate::modules::thirdparty;
 
 /// Panel state shared across handlers.
 #[derive(Clone)]
@@ -123,6 +126,12 @@ impl PanelState {
             .route("/api/shorten-links", get(list_shorten_links).post(create_shorten_link))
             .route("/api/shorten-links/{code}", delete(delete_shorten_link))
             .route("/api/settings/all", get(list_all_settings).put(save_setting))
+            .route("/api/vhost-templates", get(list_vhost_templates).post(create_vhost_template))
+            .route("/api/vhost-templates/{id}", get(get_vhost_template).put(update_vhost_template).delete(delete_vhost_template))
+            .route("/api/thirdparty", get(list_thirdparty).post(create_thirdparty))
+            .route("/api/thirdparty/{id}", get(get_thirdparty).put(update_thirdparty).delete(delete_thirdparty))
+            .route("/api/thirdparty/{id}/action", post(thirdparty_action))
+            .route("/api/thirdparty/{id}/config", get(get_thirdparty_config).put(save_thirdparty_config))
             .route("/api/server/reload", post(reload_server))            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
@@ -936,4 +945,463 @@ async fn save_setting(State(state): State<PanelState>, Json(body): Json<serde_js
     let _ = conn.execute_batch("CREATE TABLE IF NOT EXISTS module_settings (module TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(module,key))");
     let _ = conn.execute("INSERT INTO module_settings (module,key,value) VALUES (?1,?2,?3) ON CONFLICT(module,key) DO UPDATE SET value=excluded.value", rusqlite::params![module,key,value]);
     StatusCode::NO_CONTENT
+}
+
+// ============================================================================
+// Virtual Host Templates API
+// ============================================================================
+
+async fn list_vhost_templates(State(state): State<PanelState>) -> Json<ApiResponse<Vec<VHostTemplate>>> {
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, format, content, description, is_builtin, created_at, updated_at FROM vhost_templates ORDER BY name ASC"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(VHostTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                format: r.get(2)?,
+                content: r.get(3)?,
+                description: r.get(4)?,
+                is_builtin: r.get::<_, i64>(5)? != 0,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows { out.push(row?); }
+        Ok(out)
+    })();
+    match result {
+        Ok(t) => api_json(t),
+        Err(e) => api_err(&format!("list vhost templates: {}", e)),
+    }
+}
+
+async fn get_vhost_template(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<VHostTemplate>> {
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, format, content, description, is_builtin, created_at, updated_at FROM vhost_templates WHERE id = ?1",
+            rusqlite::params![id],
+            |r| Ok(VHostTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                format: r.get(2)?,
+                content: r.get(3)?,
+                description: r.get(4)?,
+                is_builtin: r.get::<_, i64>(5)? != 0,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            }),
+        )
+    })();
+    match result {
+        Ok(t) => api_json(t),
+        Err(e) => api_err(&format!("vhost template not found: {}", e)),
+    }
+}
+
+async fn create_vhost_template(
+    State(state): State<PanelState>,
+    Json(payload): Json<CreateVHostTemplate>,
+) -> Json<ApiResponse<VHostTemplate>> {
+    let id = short_id();
+    let now = now_iso();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        conn.execute(
+            "INSERT INTO vhost_templates (id, name, format, content, description, is_builtin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+            rusqlite::params![
+                id,
+                payload.name,
+                payload.format,
+                payload.content,
+                payload.description,
+                now,
+                now,
+            ],
+        )?;
+        Ok(VHostTemplate {
+            id,
+            name: payload.name,
+            format: payload.format,
+            content: payload.content,
+            description: payload.description,
+            is_builtin: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    })();
+    match result {
+        Ok(t) => api_json(t),
+        Err(e) => api_err(&format!("create vhost template: {}", e)),
+    }
+}
+
+async fn update_vhost_template(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateVHostTemplate>,
+) -> Json<ApiResponse<VHostTemplate>> {
+    let db = state.db.clone();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        let now = now_iso();
+        let id_clone = id.clone();
+        conn.execute(
+            "UPDATE vhost_templates SET
+                name = COALESCE(NULLIF(?1, ''), name),
+                format = COALESCE(NULLIF(?2, ''), format),
+                content = COALESCE(NULLIF(?3, ''), content),
+                description = COALESCE(NULLIF(?4, ''), description),
+                updated_at = ?5
+              WHERE id = ?6",
+            rusqlite::params![
+                payload.name.clone().unwrap_or_default(),
+                payload.format.clone().unwrap_or_default(),
+                payload.content.clone().unwrap_or_default(),
+                payload.description.clone().unwrap_or_default(),
+                now,
+                id_clone,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT id, name, format, content, description, is_builtin, created_at, updated_at FROM vhost_templates WHERE id = ?1",
+            rusqlite::params![id],
+            |r| Ok(VHostTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                format: r.get(2)?,
+                content: r.get(3)?,
+                description: r.get(4)?,
+                is_builtin: r.get::<_, i64>(5)? != 0,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            }),
+        )
+    })();
+    match result {
+        Ok(t) => api_json(t),
+        Err(e) => api_err(&format!("update vhost template: {}", e)),
+    }
+}
+
+async fn delete_vhost_template(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<()>> {
+    let db = state.db.clone();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        // Prevent deleting built-in templates.
+        let builtin: i64 = conn.query_row(
+            "SELECT is_builtin FROM vhost_templates WHERE id = ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        ).unwrap_or(0);
+        if builtin != 0 {
+            return Err(rusqlite::Error::InvalidColumnName("built-in template cannot be deleted".into()));
+        }
+        conn.execute("DELETE FROM vhost_templates WHERE id = ?1", rusqlite::params![id])?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => api_json(()),
+        Err(e) => api_err(&format!("delete vhost template: {}", e)),
+    }
+}
+
+// ============================================================================
+// Third-Party Services API
+// ============================================================================
+
+async fn list_thirdparty(State(state): State<PanelState>) -> Json<ApiResponse<Vec<ThirdPartyService>>> {
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, type, version, install_path, config_path, port, status, is_managed, config_content, created_at, updated_at FROM thirdparty_services ORDER BY name ASC"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ThirdPartyService {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                r#type: r.get(2)?,
+                version: r.get(3)?,
+                install_path: r.get(4)?,
+                config_path: r.get(5)?,
+                port: r.get::<_, Option<i64>>(6)?.map(|v| v as u16),
+                status: r.get(7)?,
+                is_managed: r.get::<_, i64>(8)? != 0,
+                config_content: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows { out.push(row?); }
+        Ok(out)
+    })();
+    match result {
+        Ok(t) => api_json(t),
+        Err(e) => api_err(&format!("list thirdparty: {}", e)),
+    }
+}
+
+async fn get_thirdparty(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<ThirdPartyService>> {
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, type, version, install_path, config_path, port, status, is_managed, config_content, created_at, updated_at FROM thirdparty_services WHERE id = ?1",
+            rusqlite::params![id],
+            |r| Ok(ThirdPartyService {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                r#type: r.get(2)?,
+                version: r.get(3)?,
+                install_path: r.get(4)?,
+                config_path: r.get(5)?,
+                port: r.get::<_, Option<i64>>(6)?.map(|v| v as u16),
+                status: r.get(7)?,
+                is_managed: r.get::<_, i64>(8)? != 0,
+                config_content: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
+            }),
+        )
+    })();
+    match result {
+        Ok(t) => api_json(t),
+        Err(e) => api_err(&format!("thirdparty not found: {}", e)),
+    }
+}
+
+async fn create_thirdparty(
+    State(state): State<PanelState>,
+    Json(payload): Json<CreateThirdPartyService>,
+) -> Json<ApiResponse<ThirdPartyService>> {
+    let r#type = payload.r#type.as_str();
+    let name = &payload.name;
+    let port = payload.port.unwrap_or(3306);
+    let install_path = payload.install_path.as_deref().map(std::path::Path::new);
+
+    // Provision via business logic (deep system integration).
+    let service = match thirdparty::provision_service(r#type, name, payload.version.as_deref(), install_path, port) {
+        Ok(s) => s,
+        Err(e) => return api_err(&format!("provision failed: {}", e)),
+    };
+
+    // Persist to DB.
+    let _now = now_iso();
+    let db = state.db.clone();
+    let service_clone = service.clone();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        conn.execute(
+            "INSERT INTO thirdparty_services (id, name, type, version, install_path, config_path, port, status, is_managed, config_content, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                service_clone.id,
+                service_clone.name,
+                service_clone.r#type,
+                service_clone.version,
+                service_clone.install_path,
+                service_clone.config_path,
+                service_clone.port.map(|v| v as i64),
+                service_clone.status,
+                service_clone.is_managed as i64,
+                service_clone.config_content,
+                service_clone.created_at,
+                service_clone.updated_at,
+            ],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(_) => api_json(service),
+        Err(e) => api_err(&format!("save thirdparty: {}", e)),
+    }
+}
+
+async fn update_thirdparty(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateThirdPartyService>,
+) -> Json<ApiResponse<ThirdPartyService>> {
+    let db = state.db.clone();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        let now = now_iso();
+        let id_clone = id.clone();
+        conn.execute(
+            "UPDATE thirdparty_services SET
+                name = COALESCE(NULLIF(?1, ''), name),
+                version = COALESCE(NULLIF(?2, ''), version),
+                install_path = COALESCE(NULLIF(?3, ''), install_path),
+                config_path = COALESCE(NULLIF(?4, ''), config_path),
+                port = COALESCE(?5, port),
+                status = COALESCE(NULLIF(?6, ''), status),
+                is_managed = COALESCE(?7, is_managed),
+                config_content = COALESCE(NULLIF(?8, ''), config_content),
+                updated_at = ?9
+              WHERE id = ?10",
+            rusqlite::params![
+                payload.name.clone().unwrap_or_default(),
+                payload.version.clone().unwrap_or_default(),
+                payload.install_path.clone().unwrap_or_default(),
+                payload.config_path.clone().unwrap_or_default(),
+                payload.port.map(|v| v as i64),
+                payload.status.clone().unwrap_or_default(),
+                payload.is_managed.map(|v| v as i64),
+                payload.config_content.clone().unwrap_or_default(),
+                now,
+                id_clone,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT id, name, type, version, install_path, config_path, port, status, is_managed, config_content, created_at, updated_at FROM thirdparty_services WHERE id = ?1",
+            rusqlite::params![id],
+            |r| Ok(ThirdPartyService {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                r#type: r.get(2)?,
+                version: r.get(3)?,
+                install_path: r.get(4)?,
+                config_path: r.get(5)?,
+                port: r.get::<_, Option<i64>>(6)?.map(|v| v as u16),
+                status: r.get(7)?,
+                is_managed: r.get::<_, i64>(8)? != 0,
+                config_content: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
+            }),
+        )
+    })();
+    match result {
+        Ok(t) => api_json(t),
+        Err(e) => api_err(&format!("update thirdparty: {}", e)),
+    }
+}
+
+async fn delete_thirdparty(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<()>> {
+    let db = state.db.clone();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        conn.execute("DELETE FROM thirdparty_services WHERE id = ?1", rusqlite::params![id])?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => api_json(()),
+        Err(e) => api_err(&format!("delete thirdparty: {}", e)),
+    }
+}
+
+async fn thirdparty_action(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+    Json(payload): Json<ThirdPartyAction>,
+) -> Json<ApiResponse<String>> {
+    let db = state.db.clone();
+    let action_clone_inner = payload.action.clone();
+    let action_clone_after = payload.action.clone();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, name, type, status, is_managed FROM thirdparty_services WHERE id = ?1",
+            rusqlite::params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)? != 0)),
+        )?;
+        let (svc_id, _name, r#type, _status, _managed) = row;
+        let type_clone = r#type.clone();
+
+        let action_result: Result<(), String> = (move || {
+            match action_clone_inner.as_str() {
+                "start" => thirdparty::start_mysql().map_err(|e| e.to_string()),
+                "stop" => thirdparty::stop_mysql().map_err(|e| e.to_string()),
+                "restart" => thirdparty::restart_mysql().map_err(|e| e.to_string()),
+                "status" => {
+                    let _st = thirdparty::get_service_status(&type_clone);
+                    Ok(())
+                }
+                _ => Err(format!("Unknown action: {}", action_clone_inner)),
+            }
+        })();
+
+        let new_status = if action_result.is_ok() {
+            if r#type == "mysql" {
+                thirdparty::mysql_status()
+            } else {
+                "running".to_string()
+            }
+        } else {
+            "error".to_string()
+        };
+
+        let now = now_iso();
+        conn.execute(
+            "UPDATE thirdparty_services SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![new_status, now, svc_id],
+        )?;
+        action_result.map_err(|e| rusqlite::Error::InvalidColumnName(e.into()))
+    })();
+
+    match result {
+        Ok(_) => api_json(format!("action {} executed", action_clone_after)),
+        Err(e) => api_err(&format!("thirdparty action failed: {}", e)),
+    }
+}
+
+async fn get_thirdparty_config(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<serde_json::Value>> {
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        conn.query_row(
+            "SELECT type, config_content FROM thirdparty_services WHERE id = ?1",
+            rusqlite::params![id],
+            |r| Ok(serde_json::json!({
+                "type": r.get::<_, String>(0)?,
+                "config_content": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            })),
+        )
+    })();
+    match result {
+        Ok(v) => api_json(v),
+        Err(e) => api_err(&format!("get thirdparty config: {}", e)),
+    }
+}
+
+async fn save_thirdparty_config(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<ApiResponse<String>> {
+    let config_content = body.get("config_content").and_then(|v| v.as_str()).unwrap_or("");
+    let r#type = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let now = now_iso();
+    let db = state.db.clone();
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        conn.execute(
+            "UPDATE thirdparty_services SET config_content = ?1, type = COALESCE(NULLIF(?2, ''), type), updated_at = ?3 WHERE id = ?4",
+            rusqlite::params![config_content, r#type, now, id],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => api_json("config saved".to_string()),
+        Err(e) => api_err(&format!("save thirdparty config: {}", e)),
+    }
 }

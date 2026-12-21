@@ -273,6 +273,41 @@ let chain = MiddlewareChain::new().add(Arc::new(mw));
 
 See [`docs/middleware.md`](docs/middleware.md) for details.
 
+## Virtual Host Templates
+
+LarvaPHP supports OpenLiteSpeed-style virtual host templates with variable
+substitution (`$VH_NAME`, `$VH_ROOT`, `$DOC_ROOT`, `$SERVER_ROOT`,
+`$LISTEN_ADDR`). Like the config system, it uses the **Strategy + Adapter**
+pattern: one adapter per template syntax, mapped to an internal `TemplateConfig`.
+
+Template files live in `openlitespeed-master/dist/conf/templates/`:
+
+| Template | Use case |
+|----------|----------|
+| `default.conf` | General-purpose virtual host |
+| `php.conf` | PHP applications (WordPress, Laravel, etc.) |
+| `static.conf` | Static assets (CSS, JS, images) |
+
+Usage:
+
+```rust
+use larva_php::vhost_template::{TemplateLoader, TemplateConfigBuilder};
+
+let loader = TemplateLoader::default();
+let config = TemplateConfigBuilder::new()
+    .name("php")
+    .vh_name("example.com")
+    .vh_root("/var/www/example.com")
+    .doc_root("/var/www/example.com/public")
+    .listen_addr("0.0.0.0:80")
+    .build();
+
+let tpl = loader.load_file("openlitespeed", "dist/conf/templates/php.conf", &config)?;
+```
+
+See [`docs/virtual-host-templates.md`](docs/virtual-host-templates.md) for the full
+reference, including the built-in template files and the global registry.
+
 ## Testing
 
 ```powershell

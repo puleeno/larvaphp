@@ -225,6 +225,7 @@
             <ul>
                 <li><a href="#overview">Overview</a></li>
                 <li><a href="#configuration">Configuration</a></li>
+                <li><a href="#virtual-host-templates">Virtual Host Templates</a></li>
                 <li><a href="#api">API Reference</a></li>
                 <li><a href="#hot-reload">Hot Reload</a></li>
                 <li><a href="#middleware">Middleware</a></li>
@@ -243,6 +244,7 @@
         <div class="hero-links">
             <a href="README.md" class="btn btn-primary">Read README</a>
             <a href="configuration.md" class="btn btn-outline">Configuration</a>
+            <a href="virtual-host-templates.md" class="btn btn-outline">Virtual Host Templates</a>
             <a href="api.md" class="btn btn-outline">API Reference</a>
         </div>
     </div>
@@ -322,6 +324,12 @@
             <p>Automatic TLS certificate provisioning and renewal via ACME v2 (HTTP-01 challenge).</p>
             <a href="acme-letsencrypt.md">Read ACME &rarr;</a>
         </div>
+        <div class="doc-card">
+            <span class="tag">Configuration</span>
+            <h3>Virtual Host Templates</h3>
+            <p>OpenLiteSpeed-style virtual host templates with variable substitution ($VH_NAME, $VH_ROOT, $DOC_ROOT).</p>
+            <a href="virtual-host-templates.md">Read Virtual Host Templates &rarr;</a>
+        </div>
     </div>
 
     <div class="features">
@@ -344,6 +352,13 @@
             <div>
                 <h4>Multi-Format Config</h4>
                 <p>CLI, Apache, Nginx, Caddy formats via Strategy pattern.</p>
+            </div>
+        </div>
+        <div class="feature">
+            <div class="feature-icon">&#128221;</div>
+            <div>
+                <h4>VHost Templates</h4>
+                <p>OpenLiteSpeed-style templates with variable substitution.</p>
             </div>
         </div>
         <div class="feature">

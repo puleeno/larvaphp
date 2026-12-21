@@ -3,6 +3,7 @@
 
 use rusqlite::{Connection, OpenFlags};
 use std::path::PathBuf;
+use std::fs;
 use std::sync::{Arc, Mutex};
 use tracing::{info};
 
@@ -11,6 +12,214 @@ use tracing::{info};
 pub struct PanelDb {
     pub(crate) inner: Arc<Mutex<Connection>>,
 }
+
+// Built-in OpenLiteSpeed-style virtual host template contents (fallback when
+// the template files are not present on disk).
+const DEFAULT_TEMPLATE: &str = r#"# OpenLiteSpeed default virtual host template
+# Variables: $VH_NAME $VH_ROOT $DOC_ROOT $SERVER_ROOT $LISTEN_ADDR
+
+vhRoot $SERVER_ROOT/$VH_NAME/
+configFile $SERVER_ROOT/conf/vhosts/$VH_NAME/vhconf.conf
+allowSymbolLink 1
+enableScript 1
+restrained 1
+setUIDMode 0
+chrootMode 0
+
+virtualHostConfig {
+  enableGzip 1
+  docRoot $DOC_ROOT/
+
+  index {
+    useServer 0
+    autoIndex 0
+    indexFiles index.html index.php
+  }
+
+  rewrite {
+    enable 0
+    logLevel 0
+  }
+
+  expires {
+    enableExpires 1
+  }
+
+  accessControl {
+    allow *
+  }
+
+  hotlinkCtrl {
+    enableHotlinkCtrl 0
+  }
+}
+
+accessLog $SERVER_ROOT/logs/$VH_NAME.access.log {
+  useServer 0
+  keepDays 30
+  rollingSize 100M
+  compressArchive 1
+  logUserAgent 1
+  logReferer 1
+}
+
+errorlog {
+  useServer 1
+}
+
+context / {
+  allowBrowse 1
+  location $DOC_ROOT/
+  rewrite {
+    RewriteFile .htaccess
+  }
+}
+
+context /cgi-bin/ {
+  type cgi
+  location $VH_ROOT/cgi-bin/
+  allowBrowse 1
+}
+
+awstats {
+  updateMode 0
+  siteAliases 127.0.0.1 localhost
+  updateInterval 86400
+  updateOffset 0
+  siteDomain localhost
+  workingDir $VH_ROOT/awstats
+  awstatsURI /awstats/
+}"#;
+
+const PHP_TEMPLATE: &str = r#"# OpenLiteSpeed PHP virtual host template
+# Optimized for PHP applications (LarvaPHP, WordPress, etc.)
+# Variables: $VH_NAME $VH_ROOT $DOC_ROOT $SERVER_ROOT $LISTEN_ADDR
+
+vhRoot $SERVER_ROOT/$VH_NAME/
+configFile $SERVER_ROOT/conf/vhosts/$VH_NAME/vhconf.conf
+allowSymbolLink 1
+enableScript 1
+restrained 1
+setUIDMode 0
+chrootMode 0
+
+virtualHostConfig {
+  enableGzip 1
+  docRoot $DOC_ROOT/
+
+  index {
+    useServer 0
+    autoIndex 0
+    indexFiles index.php index.html
+  }
+
+  rewrite {
+    enable 1
+    logLevel 0
+  }
+
+  expires {
+    enableExpires 1
+  }
+
+  accessControl {
+    allow *
+  }
+
+  hotlinkCtrl {
+    enableHotlinkCtrl 0
+  }
+}
+
+accessLog $SERVER_ROOT/logs/$VH_NAME.access.log {
+  useServer 0
+  keepDays 30
+  rollingSize 100M
+  compressArchive 1
+  logUserAgent 1
+  logReferer 1
+}
+
+errorlog {
+  useServer 1
+}
+
+context / {
+  allowBrowse 1
+  location $DOC_ROOT/
+  rewrite {
+    RewriteFile .htaccess
+  }
+
+  php {
+    # PHP handler via LarvaPHP LSAPI
+  }
+}
+
+context /cgi-bin/ {
+  type cgi
+  location $VH_ROOT/cgi-bin/
+  allowBrowse 1
+}"#;
+
+const STATIC_TEMPLATE: &str = r#"# OpenLiteSpeed static file virtual host template
+# Optimized for static assets (CSS, JS, images, HTML)
+# Variables: $VH_NAME $VH_ROOT $DOC_ROOT $SERVER_ROOT $LISTEN_ADDR
+
+vhRoot $SERVER_ROOT/$VH_NAME/
+configFile $SERVER_ROOT/conf/vhosts/$VH_NAME/vhconf.conf
+allowSymbolLink 1
+enableScript 0
+restrained 1
+setUIDMode 0
+chrootMode 0
+
+virtualHostConfig {
+  enableGzip 1
+  docRoot $DOC_ROOT/
+
+  index {
+    useServer 0
+    autoIndex 1
+    indexFiles index.html index.htm
+  }
+
+  rewrite {
+    enable 0
+    logLevel 0
+  }
+
+  expires {
+    enableExpires 1
+    expiresDefault A604800
+  }
+
+  accessControl {
+    allow *
+  }
+
+  hotlinkCtrl {
+    enableHotlinkCtrl 0
+  }
+}
+
+accessLog $SERVER_ROOT/logs/$VH_NAME.access.log {
+  useServer 0
+  keepDays 30
+  rollingSize 100M
+  compressArchive 1
+  logUserAgent 1
+  logReferer 1
+}
+
+errorlog {
+  useServer 1
+}
+
+context / {
+  allowBrowse 1
+  location $DOC_ROOT/
+}"#;
 
 impl PanelDb {
     /// Open (or create) the panel database at the given path.
@@ -149,6 +358,22 @@ impl PanelDb {
             "#,
         ).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 
+        conn.execute_batch(
+            // --- Virtual Host Templates (OpenLiteSpeed-style) ---
+            r#"
+            CREATE TABLE IF NOT EXISTS vhost_templates (
+                id           TEXT PRIMARY KEY,
+                name         TEXT NOT NULL UNIQUE,
+                format       TEXT NOT NULL DEFAULT 'openlitespeed',
+                content      TEXT NOT NULL DEFAULT '',
+                description  TEXT,
+                is_builtin   INTEGER NOT NULL DEFAULT 0,
+                created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        ).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
         // Seed default permissions
         let seeds = [
             ("admin", "users.manage"), ("admin", "websites.manage"), ("admin", "settings.manage"), ("admin", "ssl.manage"),
@@ -191,6 +416,55 @@ impl PanelDb {
                 ],
             ).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
             info!("Seeded default admin user (username: admin, password: admin)");
+        }
+
+        conn.execute_batch(
+            // --- Third-Party Services (MySQL, phpMyAdmin, ...) ---
+            r#"
+            CREATE TABLE IF NOT EXISTS thirdparty_services (
+                id           TEXT PRIMARY KEY,
+                name         TEXT NOT NULL,
+                type         TEXT NOT NULL,
+                version      TEXT,
+                install_path TEXT,
+                config_path  TEXT,
+                port         INTEGER,
+                status       TEXT NOT NULL DEFAULT 'not_installed',
+                is_managed   INTEGER NOT NULL DEFAULT 1,
+                config_content TEXT,
+                created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        ).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+        // Seed built-in OpenLiteSpeed-style virtual host templates if table empty.
+        let tpl_count: i64 = conn.query_row("SELECT COUNT(*) FROM vhost_templates", [], |row| row.get(0)).unwrap_or(0);
+        if tpl_count == 0 {
+            let template_dirs = [
+                PathBuf::from("openlitespeed-master/dist/conf/templates"),
+                PathBuf::from("../openlitespeed-master/dist/conf/templates"),
+            ];
+            let template_dir = template_dirs.iter().find(|d| d.is_dir()).cloned();
+            let now = chrono::Utc::now().to_rfc3339();
+            let templates: Vec<(&str, &str, &str, &str)> = vec![
+                ("default", "default.conf", "General-purpose virtual host", DEFAULT_TEMPLATE),
+                ("php", "php.conf", "PHP applications (WordPress, Laravel, etc.)", PHP_TEMPLATE),
+                ("static", "static.conf", "Static assets (CSS, JS, images)", STATIC_TEMPLATE),
+            ];
+            for (name, file, description, fallback) in templates {
+                let content = if let Some(dir) = &template_dir {
+                    let p = dir.join(file);
+                    fs::read_to_string(&p).unwrap_or_else(|_| fallback.to_string())
+                } else {
+                    fallback.to_string()
+                };
+                let _ = conn.execute(
+                    "INSERT INTO vhost_templates (id, name, format, content, description, is_builtin, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+                    rusqlite::params![uuid::Uuid::new_v4().to_string(), name, "openlitespeed", content, description, now, now],
+                );
+            }
         }
 
         Ok(())
