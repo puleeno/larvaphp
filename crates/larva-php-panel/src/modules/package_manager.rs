@@ -1,10 +1,23 @@
 //! LarvaPHP package manager - per-OS package installation for third-party services.
 //!
 //! Detects the host OS and available package manager, then installs packages
-//! using the appropriate backend with per-OS package name mappings.
-//! No dependency on Laragon, XAMPP, or any third-party stack.
+//! using the appropriate backend:
+//! - Linux/Debian:   `apt install <pkg>`
+//! - Linux/RHEL:     `dnf install <pkg>` / `yum install <pkg>`
+//! - Linux/Arch:     `pacman -S <pkg>`
+//! - Linux/Alpine:   `apk add <pkg>`
+//! - macOS:          `brew install <pkg>`
+//! - Windows:        `choco` / `winget`, falling back to direct .msi/.exe download
+//!
+//! No dependency on Laragon, XAMPP, or any third-party stack — purely per-OS
+//! package management, like apt on Debian.
 
+use std::fs;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use reqwest::Url;
 
 // ============================================================================
 // OS detection
@@ -45,6 +58,7 @@ pub enum PkgManager {
     Pacman,
     Apk,
     Brew,
+    WindowsDirect, // download .msi/.exe directly on Windows
     None,
 }
 
@@ -58,7 +72,7 @@ pub fn detect_pkg_manager() -> PkgManager {
             if command_exists("winget") {
                 return PkgManager::Winget;
             }
-            PkgManager::None
+            PkgManager::WindowsDirect
         }
         OsKind::Linux => {
             if command_exists("apt-get") {
@@ -91,6 +105,22 @@ pub fn detect_pkg_manager() -> PkgManager {
     }
 }
 
+pub fn pkg_manager_name(pm: PkgManager) -> &'static str {
+    match pm {
+        PkgManager::Choco => "chocolatey (choco)",
+        PkgManager::Winget => "winget",
+        PkgManager::AptGet => "apt-get",
+        PkgManager::Apt => "apt",
+        PkgManager::Dnf => "dnf",
+        PkgManager::Yum => "yum",
+        PkgManager::Pacman => "pacman",
+        PkgManager::Apk => "apk",
+        PkgManager::Brew => "homebrew (brew)",
+        PkgManager::WindowsDirect => "direct download (.msi/.exe)",
+        PkgManager::None => "none",
+    }
+}
+
 fn command_exists(cmd: &str) -> bool {
     Command::new(cmd).arg("--version").output().is_ok()
 }
@@ -105,8 +135,10 @@ pub fn package_name_for(software: &str) -> Option<&'static str> {
     match os {
         OsKind::Windows => match software {
             "mysql" => Some("mysql"),
+            "mysql-server" => Some("mysql"),
             "phpmyadmin" => Some("phpmyadmin"),
             "php" => Some("php"),
+            "php-embed" => Some("php-embed"),
             "nginx" => Some("nginx"),
             "redis" => Some("redis"),
             "nodejs" => Some("nodejs"),
@@ -118,8 +150,10 @@ pub fn package_name_for(software: &str) -> Option<&'static str> {
         },
         OsKind::Linux => match software {
             "mysql" => Some("mysql-server"),
+            "mysql-server" => Some("mysql-server"),
             "phpmyadmin" => Some("phpmyadmin"),
             "php" => Some("php"),
+            "php-embed" => Some("php-embed"),
             "nginx" => Some("nginx"),
             "redis" => Some("redis"),
             "nodejs" => Some("nodejs"),
@@ -131,8 +165,10 @@ pub fn package_name_for(software: &str) -> Option<&'static str> {
         },
         OsKind::Macos => match software {
             "mysql" => Some("mysql"),
+            "mysql-server" => Some("mysql"),
             "phpmyadmin" => Some("phpmyadmin"),
             "php" => Some("php"),
+            "php-embed" => Some("php@8.3"),
             "nginx" => Some("nginx"),
             "redis" => Some("redis"),
             "nodejs" => Some("node"),
@@ -144,6 +180,149 @@ pub fn package_name_for(software: &str) -> Option<&'static str> {
         },
         OsKind::Unknown => None,
     }
+}
+
+/// Returns a human-readable display name for a software package.
+pub fn software_display_name(software: &str) -> String {
+    match software {
+        "mysql" => "MySQL Server".to_string(),
+        "mysql-server" => "MySQL Server".to_string(),
+        "phpmyadmin" => "phpMyAdmin".to_string(),
+        "php" => "PHP".to_string(),
+        "php-embed" => "PHP Embed".to_string(),
+        "nginx" => "Nginx".to_string(),
+        "redis" => "Redis".to_string(),
+        "nodejs" => "Node.js".to_string(),
+        "python" => "Python".to_string(),
+        "git" => "Git".to_string(),
+        "curl" => "cURL".to_string(),
+        "unzip" => "unzip".to_string(),
+        _ => software.to_string(),
+    }
+}
+
+/// List all software packages that can be installed on the current OS.
+pub fn list_available_packages() -> Vec<&'static str> {
+    let os = detect_os();
+    match os {
+        OsKind::Windows => vec![
+            "mysql", "phpmyadmin", "php", "php-embed", "nginx", "redis",
+            "nodejs", "python", "git", "curl", "unzip",
+        ],
+        OsKind::Linux => vec![
+            "mysql", "mysql-server", "phpmyadmin", "php", "php-embed", "nginx",
+            "redis", "nodejs", "python", "git", "curl", "unzip",
+        ],
+        OsKind::Macos => vec![
+            "mysql", "phpmyadmin", "php", "php-embed", "nginx", "redis",
+            "nodejs", "python", "git", "curl", "unzip",
+        ],
+        OsKind::Unknown => vec![],
+    }
+}
+
+// ============================================================================
+// Windows direct download installer URLs (.msi / .exe)
+// ============================================================================
+
+/// Known direct download URLs for Windows installers (used when choco/winget are unavailable).
+struct WindowsInstaller {
+    pub software: &'static str,
+    pub url: &'static str,
+    pub kind: InstallerKind,
+    pub silent_args: &'static [&'static str],
+    pub _check_binary: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InstallerKind {
+    Msi,
+    Exe,
+    Zip,
+}
+
+const WINDOWS_INSTALLERS: &[WindowsInstaller] = &[
+    WindowsInstaller {
+        software: "mysql",
+        url: "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-installer-community-8.4.34.msi",
+        kind: InstallerKind::Msi,
+        silent_args: &["/quiet", "/qn", "/norestart"],
+        _check_binary: "mysqld",
+    },
+    WindowsInstaller {
+        software: "php",
+        url: "https://windows.php.net/downloads/releases/php-8.3.30-Win32-vs16-x64.zip",
+        kind: InstallerKind::Zip,
+        silent_args: &[],
+        _check_binary: "php",
+    },
+    WindowsInstaller {
+        software: "php-embed",
+        url: "https://windows.php.net/downloads/releases/php-8.3.30-Win32-vs16-x64.zip",
+        kind: InstallerKind::Zip,
+        silent_args: &[],
+        _check_binary: "php",
+    },
+    WindowsInstaller {
+        software: "phpmyadmin",
+        url: "https://github.com/phpmyadmin/phpmyadmin/releases/download/STABLE_5_2_1/phpMyAdmin-5.2.1-all-languages.zip",
+        kind: InstallerKind::Zip,
+        silent_args: &[],
+        _check_binary: "index.php",
+    },
+    WindowsInstaller {
+        software: "nginx",
+        url: "https://nginx.org/packages/mainline/windows/nginx-1.25.4.zip",
+        kind: InstallerKind::Zip,
+        silent_args: &[],
+        _check_binary: "nginx",
+    },
+    WindowsInstaller {
+        software: "redis",
+        url: "https://github.com/microsoftarchive/redis/releases/download/win-3.2.100/Redis-x64-3.2.100.msi",
+        kind: InstallerKind::Msi,
+        silent_args: &["/quiet", "/qn", "/norestart"],
+        _check_binary: "redis-server",
+    },
+    WindowsInstaller {
+        software: "nodejs",
+        url: "https://nodejs.org/dist/v20.11.0/node-v20.11.0-x64.msi",
+        kind: InstallerKind::Msi,
+        silent_args: &["/quiet", "/qn", "/norestart"],
+        _check_binary: "node",
+    },
+    WindowsInstaller {
+        software: "python",
+        url: "https://www.python.org/ftp/python/3.11.0/python-3.11.0-amd64.exe",
+        kind: InstallerKind::Exe,
+        silent_args: &["/quiet", "InstallAllUsers=1", "PrependPath=1"],
+        _check_binary: "python",
+    },
+    WindowsInstaller {
+        software: "git",
+        url: "https://github.com/git-for-windows/git/releases/download/v2.43.0.windows.1/Git-2.43.0.2-64-bit.exe",
+        kind: InstallerKind::Exe,
+        silent_args: &["/VERYSILENT", "/NORESTART", "/NOCANCEL", "/SP-"],
+        _check_binary: "git",
+    },
+    WindowsInstaller {
+        software: "curl",
+        url: "https://curl.se/windows/dl-8.4.0/curl-8.4.0_1-win64-mingw.zip",
+        kind: InstallerKind::Zip,
+        silent_args: &[],
+        _check_binary: "curl",
+    },
+    WindowsInstaller {
+        software: "unzip",
+        url: "",
+        kind: InstallerKind::Msi,
+        silent_args: &[],
+        _check_binary: "unzip",
+    },
+];
+
+fn find_windows_installer(software: &str) -> Option<&'static WindowsInstaller> {
+    WINDOWS_INSTALLERS.iter().find(|i| i.software == software)
 }
 
 // ============================================================================
@@ -167,9 +346,11 @@ pub fn install_package(software: &str) -> Result<(), String> {
         PkgManager::Pacman => run_pacman_install(pkg_name),
         PkgManager::Apk => run_apk_install(pkg_name),
         PkgManager::Brew => run_brew_install(pkg_name),
+        PkgManager::WindowsDirect => run_windows_direct_install(software),
         PkgManager::None => Err(format!(
-            "No package manager found on this OS. Please install '{}' manually.",
-            software
+            "No package manager found on this OS. Please install '{}' ({}) manually.",
+            software,
+            software_display_name(software)
         )),
     }
 }
@@ -190,7 +371,13 @@ fn run_choco_install(pkg: &str) -> Result<(), String> {
 
 fn run_winget_install(pkg: &str) -> Result<(), String> {
     let status = Command::new("winget")
-        .args(["install", pkg, "--silent", "--accept-package-agreements", "--accept-source-agreements"])
+        .args([
+            "install",
+            pkg,
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -203,6 +390,12 @@ fn run_winget_install(pkg: &str) -> Result<(), String> {
 }
 
 fn run_apt_get_install(pkg: &str) -> Result<(), String> {
+    // Ensure package lists are fresh
+    let _ = Command::new("apt-get")
+        .args(["update"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let status = Command::new("apt-get")
         .args(["install", "-y", pkg])
         .stdout(Stdio::null())
@@ -217,6 +410,11 @@ fn run_apt_get_install(pkg: &str) -> Result<(), String> {
 }
 
 fn run_apt_install(pkg: &str) -> Result<(), String> {
+    let _ = Command::new("apt")
+        .args(["update"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let status = Command::new("apt")
         .args(["install", "-y", pkg])
         .stdout(Stdio::null())
@@ -301,6 +499,136 @@ fn run_brew_install(pkg: &str) -> Result<(), String> {
 }
 
 // ============================================================================
+// Windows direct download (.msi / .exe / .zip)
+// ============================================================================
+
+/// Download and install a package on Windows directly from a known URL,
+/// used when neither choco nor winget is available.
+fn run_windows_direct_install(software: &str) -> Result<(), String> {
+    let installer = match find_windows_installer(software) {
+        Some(i) => i,
+        None => {
+            return Err(format!(
+                "No direct download URL known for '{}' ({}) on Windows. Install manually.",
+                software,
+                software_display_name(software)
+            ));
+        }
+    };
+
+    if installer.url.is_empty() {
+        return Err(format!(
+            "Direct download not available for '{}' ({}) on Windows. Install manually.",
+            software,
+            software_display_name(software)
+        ));
+    }
+
+    let temp_dir = match std::env::temp_dir().to_str() {
+        Some(p) => PathBuf::from(p),
+        None => return Err("Cannot determine temp directory".to_string()),
+    };
+    let file_name = installer.url.split('/').last().unwrap_or("installer");
+    let download_path = temp_dir.join(format!("larva-{}-{}", software, file_name));
+
+    // Download
+    let mut file = fs::File::create(&download_path)
+        .map_err(|e| format!("create temp file failed: {}", e))?;
+    let response = reqwest::blocking::get(Url::parse(installer.url).map_err(|e| format!("invalid URL: {}", e))?)
+        .map_err(|e| format!("download failed for {}: {}", software, e))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "download failed for {}: HTTP {}",
+            software,
+            response.status()
+        ));
+    }
+    let mut content = BufReader::new(response);
+    std::io::copy(&mut content, &mut file)
+        .map_err(|e| format!("write download failed: {}", e))?;
+    drop(file);
+
+    match installer.kind {
+        InstallerKind::Msi => run_msi_install(&download_path, installer.silent_args),
+        InstallerKind::Exe => run_exe_install(&download_path, installer.silent_args),
+        InstallerKind::Zip => run_zip_install(&download_path, software),
+    }
+}
+
+fn run_msi_install(path: &Path, args: &[&str]) -> Result<(), String> {
+    let status = Command::new("msiexec")
+        .args(std::iter::once("/i").chain(args.iter().copied()).chain(std::iter::once(path.to_str().unwrap())))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("msiexec failed: {}", e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("msiexec install did not succeed for {:?}", path))
+    }
+}
+
+fn run_exe_install(path: &Path, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(path)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("exe install failed: {}", e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("exe install did not succeed for {:?}", path))
+    }
+}
+
+fn run_zip_install(path: &Path, software: &str) -> Result<(), String> {
+    // Extract zip using PowerShell Expand-Archive to a staging dir, then move binaries
+    // to a well-known location under %PROGRAMFILES%\LarvaPHP\<software>
+    let program_files = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
+    let target_dir = PathBuf::from(&program_files).join("LarvaPHP").join(software);
+
+    let staging = std::env::temp_dir().join(format!("larva-{}-staging", software));
+
+    // Extract with PowerShell
+    let ps_script = format!(
+        "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+        path.display(),
+        staging.display()
+    );
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
+        .status()
+        .map_err(|e| format!("powershell expand-archive failed: {}", e))?;
+    if !status.success() {
+        return Err(format!("extract zip failed for {:?}", path));
+    }
+
+    fs::create_dir_all(&target_dir).map_err(|e| format!("create target dir failed: {}", e))?;
+
+    // Move all extracted files to target dir
+    for entry in fs::read_dir(&staging).map_err(|e| format!("read staging dir failed: {}", e))? {
+        let entry = entry.map_err(|e| format!("staging entry failed: {}", e))?;
+        let src = entry.path();
+        let dst = target_dir.join(entry.file_name());
+        if src.is_dir() {
+            let _ = fs::remove_dir_all(&dst);
+            fs::rename(&src, &dst).map_err(|e| format!("move dir failed: {}", e))?;
+        } else {
+            let _ = fs::remove_file(&dst);
+            fs::rename(&src, &dst).map_err(|e| format!("move file failed: {}", e))?;
+        }
+    }
+
+    // Clean up staging and zip
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_file(path);
+
+    Ok(())
+}
+
+// ============================================================================
 // Helper: check if a package/binary is already installed
 // ============================================================================
 
@@ -323,8 +651,10 @@ pub fn ensure_installed(software: &str) -> Result<(), String> {
 fn binary_hint(software: &str) -> Vec<&'static str> {
     match software {
         "mysql" => vec!["mysqld", "mysql"],
+        "mysql-server" => vec!["mysqld", "mysql"],
         "phpmyadmin" => vec![],
         "php" => vec!["php"],
+        "php-embed" => vec!["php"],
         "nginx" => vec!["nginx"],
         "redis" => vec!["redis-server"],
         "nodejs" => vec!["node"],

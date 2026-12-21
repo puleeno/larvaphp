@@ -8,8 +8,8 @@
 ; ------------------------------------------------------------
 ; General settings
 ; ------------------------------------------------------------
-Name "LarvaPHP Web Control Panel"
-OutFile "larva-php-panel-setup.exe"
+Name "LarvaPHP Web Server"
+OutFile "larva-php-setup.exe"
 InstallDir "$PROGRAMFILES64\LarvaPHP"
 RequestExecutionLevel admin
 
@@ -36,6 +36,7 @@ RequestExecutionLevel admin
 Section "LarvaPHP Panel" SecMain
     SetOutPath "$INSTDIR"
     File "larva-php-panel.exe"
+    File "larva-php.exe"
     WriteUninstaller "$INSTDIR\uninstall.exe"
     
     ; Create data directory
@@ -47,7 +48,7 @@ Section "LarvaPHP Panel" SecMain
     ; ExecWait 'setx PATH "%PATH%;$INSTDIR" /M'
     
     ; Create registry uninstall info
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "DisplayName" "LarvaPHP Web Control Panel"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "DisplayName" "LarvaPHP Web Server"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "UninstallString" `"$INSTDIR\uninstall.exe"`
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "DisplayVersion" "1.15.0"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "Publisher" "LarvaPHP"
@@ -60,6 +61,15 @@ Section "Windows Service: LarvaPHP Panel" SecService
     ExecWait 'sc.exe failure "LarvaPHP Panel" actions= restart/5000/restart/5000/restart/5000 reset= 86400'
     ; Start the service
     ExecWait 'net start "LarvaPHP Panel"'
+SectionEnd
+
+Section "Windows Service: LarvaPHP (main)" SecMainService
+    ; Create Windows service for the main LarvaPHP binary
+    ExecWait 'sc.exe create "LarvaPHP" binPath= `"$INSTDIR\larva-php.exe --panel 9000"` start= auto DisplayName= "LarvaPHP Web Server"'
+    ExecWait 'sc.exe description "LarvaPHP" "LarvaPHP v2 - Modern PHP application server written in Rust"'
+    ExecWait 'sc.exe failure "LarvaPHP" actions= restart/5000/restart/5000/restart/5000 reset= 86400'
+    ; Start the service
+    ExecWait 'net start "LarvaPHP"'
 SectionEnd
 
 Section "MySQL Server" SecMySQL
@@ -80,6 +90,7 @@ SectionEnd
 Section "Start Menu Shortcuts" SecShortcuts
     CreateDirectory "$SMPROGRAMS\LarvaPHP"
     CreateShortCut "$SMPROGRAMS\LarvaPHP\LarvaPHP Panel.lnk" "$INSTDIR\larva-php-panel.exe"
+    CreateShortCut "$SMPROGRAMS\LarvaPHP\LarvaPHP.lnk" "$INSTDIR\larva-php.exe"
     CreateShortCut "$SMPROGRAMS\LarvaPHP\Uninstall LarvaPHP.lnk" "$INSTDIR\uninstall.exe"
 SectionEnd
 
@@ -87,12 +98,15 @@ SectionEnd
 ; Uninstaller sections
 ; ------------------------------------------------------------
 Section Uninstall
-    ; Stop and remove Windows service
+    ; Stop and remove Windows services
+    ExecWait 'net stop "LarvaPHP"'
+    ExecWait 'sc.exe delete "LarvaPHP"'
     ExecWait 'net stop "LarvaPHP Panel"'
     ExecWait 'sc.exe delete "LarvaPHP Panel"'
     
     ; Remove files
     Delete "$INSTDIR\larva-php-panel.exe"
+    Delete "$INSTDIR\larva-php.exe"
     Delete "$INSTDIR\uninstall.exe"
     RMDir /r "$INSTDIR\data"
     RMDir /r "$INSTDIR\logs"
@@ -111,14 +125,16 @@ SectionEnd
 ; ------------------------------------------------------------
 ; Custom messages
 ; ------------------------------------------------------------
-LangString DESC_SecMain ${LANG_ENGLISH} "LarvaPHP Web Control Panel application"
-LangString DESC_SecService ${LANG_ENGLISH} "Install LarvaPHP Panel as a Windows service (auto-start)"
+LangString DESC_SecMain ${LANG_ENGLISH} "LarvaPHP Web Server application (panel + main binary)"
+LangString DESC_SecService ${LANG_ENGLISH} "Install LarvaPHP Panel as a Windows service (auto-start, port 9000)"
+LangString DESC_SecMainService ${LANG_ENGLISH} "Install LarvaPHP main binary as a Windows service (auto-start)"
 LangString DESC_SecMySQL ${LANG_ENGLISH} "Install MySQL Server via package manager"
 LangString DESC_SecShortcuts ${LANG_ENGLISH} "Create Start Menu shortcuts"
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
 !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(DESC_SecMain)
 !insertmacro MUI_DESCRIPTION_TEXT ${SecService} $(DESC_SecService)
+!insertmacro MUI_DESCRIPTION_TEXT ${SecMainService} $(DESC_SecMainService)
 !insertmacro MUI_DESCRIPTION_TEXT ${SecMySQL} $(DESC_SecMySQL)
 !insertmacro MUI_DESCRIPTION_TEXT ${SecShortcuts} $(DESC_SecShortcuts)
 !insertmacro MUI_FUNCTION_DESCRIPTION_END

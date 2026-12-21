@@ -513,7 +513,9 @@ fn main() -> ExitCode {
 
         // Create DB provider early so Lua modules can use larva.db.
         #[cfg(feature = "panel")]
-        let db_provider_early = larva_php::panel::PanelDbProvider::new().ok().map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn larva_php::panel::DbProvider>);
+        let panel_db_path_early = format!("{}\\data\\larva-panel.db", std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".to_string()));
+        #[cfg(feature = "panel")]
+        let db_provider_early = larva_php::panel::PanelDbProvider::new(&panel_db_path_early).ok().map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn larva_php::panel::DbProvider>);
         #[cfg(feature = "lua")]
         if let Some(dp) = &db_provider_early { larva_php::modules::lua::set_db_provider(dp.clone()); }
 
@@ -863,6 +865,7 @@ fn main() -> ExitCode {
                 let panel_port = args.panel.as_deref().unwrap_or("9000");
                 let port = panel_port.parse::<u16>().unwrap_or(9000);
                 let panel_addr = format!("0.0.0.0:{}", port);
+                let panel_db_path = format!("{}\\data\\larva-panel.db", std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".to_string()));
                 tracing::info!("Starting isolated web control panel on http://{}", panel_addr);
 
                 let reloader: std::sync::Arc<dyn larva_php::panel::VHostReloader> =
@@ -904,6 +907,7 @@ fn main() -> ExitCode {
                             Some(wp),
                             db_provider_early,
                             Some(mp),
+                            &panel_db_path,
                         ))
                     }));
 
