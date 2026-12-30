@@ -60,7 +60,7 @@ pub mod imp {
             ("cache-control".to_string(), "no-store".to_string()),
             ("server".to_string(), "LarvaPHP".to_string()),
             ("x-content-type-options".to_string(), "nosniff".to_string()),
-            ("x-frame-options".to_string(), "DENY".to_string()),
+            ("x-frame-options".to_string(), "SAMEORIGIN".to_string()),
             ("referrer-policy".to_string(), "no-referrer".to_string()),
         ]
     }

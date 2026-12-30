@@ -163,7 +163,7 @@ fn proxy_error(status: StatusCode, message: &str) -> Response<HttpResponseBody> 
             .header("content-length", html.len().to_string())
             .header("cache-control", "no-store")
             .header("x-content-type-options", "nosniff")
-            .header("x-frame-options", "DENY")
+            .header("x-frame-options", "SAMEORIGIN")
             .header("referrer-policy", "no-referrer")
             .header("server", "LarvaPHP")
             .body(Full::new(Bytes::from(html)))

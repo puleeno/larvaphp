@@ -834,8 +834,10 @@ impl Server {
         let mut builder = Response::builder()
             .status(status_code)
             .header("server", "LarvaPHP")
-            .header("x-content-type-options", "nosniff")
-            .header("x-frame-options", "DENY");
+            .header("x-content-type-options", "nosniff");
+        if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("x-frame-options")) {
+            builder = builder.header("x-frame-options", "SAMEORIGIN");
+        }
 
         if let Some(alt) = alt_svc_header() {
             builder = builder.header("alt-svc", alt);
@@ -1751,8 +1753,10 @@ impl Server {
                                             Response::builder()
                                                 .status(status_code)
                                                 .header("server", "LarvaPHP")
-                                                .header("x-content-type-options", "nosniff")
-                                                .header("x-frame-options", "DENY");
+                                                .header("x-content-type-options", "nosniff");
+                                        if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("x-frame-options")) {
+                                            builder = builder.header("x-frame-options", "SAMEORIGIN");
+                                        }
 
                                         if let Some(alt) = alt_svc_header() {
                                             builder = builder.header("alt-svc", alt);
@@ -2347,7 +2351,7 @@ fn try_x_sendfile(
         .status(status_code)
         .header("server", "LarvaPHP")
         .header("x-content-type-options", "nosniff")
-        .header("x-frame-options", "DENY")
+        .header("x-frame-options", "SAMEORIGIN")
         .header("content-type", mime)
         .header("content-length", content.len().to_string())
         .header("accept-ranges", "bytes");
@@ -2663,7 +2667,7 @@ fn error_page_parts(
         ("cache-control".to_string(), "no-store".to_string()),
         ("server".to_string(), "LarvaPHP".to_string()),
         ("x-content-type-options".to_string(), "nosniff".to_string()),
-        ("x-frame-options".to_string(), "DENY".to_string()),
+        ("x-frame-options".to_string(), "SAMEORIGIN".to_string()),
         ("referrer-policy".to_string(), "no-referrer".to_string()),
     ];
     if let Some(alt) = alt_svc_header() {
@@ -2926,7 +2930,7 @@ fn edge_cache_response(page: &CachedPage, method: &str, accepts_gzip: bool) -> R
         .status(status)
         .header("server", "LarvaPHP")
         .header("x-content-type-options", "nosniff")
-        .header("x-frame-options", "DENY")
+        .header("x-frame-options", "SAMEORIGIN")
         .header("cache-control", "no-cache")
         .header("x-jankx-cache", "HIT")
         .header("x-larva-edge-cache", "HIT")
@@ -3140,7 +3144,7 @@ fn serve_static_file_parts(
         ("etag", etag),
         ("cache-control", cache_control),
         ("x-content-type-options", "nosniff".to_string()),
-        ("x-frame-options", "DENY".to_string()),
+        ("x-frame-options", "SAMEORIGIN".to_string()),
         srv(),
     ];
     if !gzip_live {
