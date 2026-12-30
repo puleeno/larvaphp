@@ -24,6 +24,7 @@ which = "6"
 dirs = "5"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = "0.3"
+larva-php-service = { workspace = true }
 
 [features]
 default = []

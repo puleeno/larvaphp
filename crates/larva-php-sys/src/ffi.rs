@@ -45,25 +45,30 @@ pub struct zend_refcounted_h {
     pub u: u32,
 }
 
-/// Opaque `zend_array` (HashTable).
+/// `zend_array` (HashTable) — PHP 8.3 x64 layout (zend_types.h).
 #[repr(C)]
 pub struct zend_array {
     pub gc: zend_refcounted_h,
     pub u: zend_array_u,
-    pub nTableSize: u32,
+    pub nTableMask: u32,
+    pub arData: *mut Bucket,
     pub nNumUsed: u32,
     pub nNumOfElements: u32,
-    pub nTableMask: u32,
+    pub nTableSize: u32,
     pub nInternalPointer: u32,
-    pub nNextFreeElement: u64,
-    pub pInternalPointer: *mut Bucket,
+    pub nNextFreeElement: i64,
+    pub pDestructor: dtor_func_t,
 }
 
 #[repr(C)]
 pub struct zend_array_u {
     pub flags: u32,
-    pub _unused: u32,
 }
+
+// Guard against ABI layout drift (PHP 8.3 x64).
+const _: () = assert!(std::mem::size_of::<zval>() == 16);
+const _: () = assert!(std::mem::size_of::<Bucket>() == 32);
+const _: () = assert!(std::mem::size_of::<zend_array>() == 56);
 
 /// A single hash table bucket.
 #[repr(C)]
@@ -241,12 +246,13 @@ pub struct zend_file_handle {
 pub type zend_file_handle_type = c_int;
 pub type zend_stream_handle = *mut c_void;
 
-/// `zend_refcounted_h` constants.
-pub const GC_NOT_COLLECTABLE: u32 = 1 << 11;
-pub const GC_PROTECTED: u32 = 1 << 12;
-pub const GC_IMMUTABLE: u32 = 1 << 13;
-pub const GC_PERSISTENT: u32 = 1 << 14;
-pub const GC_RECURSIVE: u32 = 1 << 15;
+/// `zend_refcounted_h` flags (bits 4..9 of `u`, GC_FLAGS_MASK 0x3f0).
+pub const GC_NOT_COLLECTABLE: u32 = 1 << 4;
+/// PHP: "used for recursion detection".
+pub const GC_PROTECTED: u32 = 1 << 5;
+pub const GC_IMMUTABLE: u32 = 1 << 6;
+pub const GC_PERSISTENT: u32 = 1 << 7;
+pub const GC_PERSISTENT_LOCAL: u32 = 1 << 8;
 
 // ============================================================================
 // Zend Engine API (from Zend/zend.h, zend_API.h, zend_hash.h, etc.)
@@ -270,12 +276,17 @@ extern "C" {
     // Hash table operations
     // ========================================================================
 
+    // php8.lib exports these three under stdcall-style decorated names
+    // (verified with `dumpbin /linkermember`); the plain names do not
+    // resolve at link time.
+    #[link_name = "zend_hash_str_update@@32"]
     pub fn zend_hash_str_update(
         ht: *mut zend_array,
         key: *const c_char,
         len: usize,
         val: *mut zval,
     ) -> *mut zval;
+    #[link_name = "zend_hash_next_index_insert@@16"]
     pub fn zend_hash_next_index_insert(ht: *mut zend_array, val: *mut zval) -> *mut zval;
     pub fn zend_hash_init(
         ht: *mut zend_array,
@@ -283,6 +294,7 @@ extern "C" {
         pDestructor: dtor_func_t,
         persistent: bool,
     );
+    #[link_name = "zend_hash_destroy@@8"]
     pub fn zend_hash_destroy(ht: *mut zend_array);
     pub fn zend_hash_release(ht: *mut zend_array);
     pub fn zend_array_dup(ht: *const zend_array) -> *mut zend_array;

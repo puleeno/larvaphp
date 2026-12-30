@@ -44,6 +44,15 @@ Section "LarvaPHP Panel" SecMain
     CreateDirectory "$INSTDIR\data"
     CreateDirectory "$INSTDIR\logs"
     CreateDirectory "$INSTDIR\config"
+
+    ; Default web root for the main server service (created only once so an
+    ; upgrade never overwrites an existing site)
+    CreateDirectory "$INSTDIR\sites\default"
+    IfFileExists "$INSTDIR\sites\default\index.php" default_index_done
+    FileOpen $0 "$INSTDIR\sites\default\index.php" w
+    FileWrite $0 '<?php phpinfo(); ?>'
+    FileClose $0
+default_index_done:
     
     ; Add to PATH (user can add manually via System Properties)
     ; ExecWait 'setx PATH "%PATH%;$INSTDIR" /M'
@@ -94,7 +103,9 @@ service_main_ready:
     ExecWait 'sc.exe delete "LarvaPHP"'
 
     ; Quote the executable path separately: $INSTDIR may contain spaces.
-    ExecWait 'sc.exe create "LarvaPHP" binPath= "\"$INSTDIR\larva-php.exe\" --panel 9000" start= auto DisplayName= "LarvaPHP Web Server"' $0
+    ; The main server needs an explicit --root (otherwise it exits with the
+    ; usage message, code 1) and must NOT share the panel's port 9000.
+    ExecWait 'sc.exe create "LarvaPHP" binPath= "\"$INSTDIR\larva-php.exe\" --root \"$INSTDIR\sites\default\" --addr 0.0.0.0:80" start= auto DisplayName= "LarvaPHP Web Server"' $0
     ${If} $0 != 0
         MessageBox MB_ICONSTOP "Failed to register the LarvaPHP service (error $0).$\r$\nThe installer may need to be run as Administrator."
         Abort
@@ -105,7 +116,7 @@ service_main_ready:
     ; Start the service
     ExecWait 'net start "LarvaPHP"' $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP "LarvaPHP service could not be started (error $0).$\r$\nCheck that $INSTDIR\larva-php.exe exists and that port 9000 is free."
+        MessageBox MB_ICONSTOP "LarvaPHP service could not be started (error $0).$\r$\nCheck that $INSTDIR\larva-php.exe exists, that $INSTDIR\sites\default is present and that port 80 is free."
     ${EndIf}
 SectionEnd
 
@@ -148,6 +159,7 @@ Section Uninstall
     RMDir /r "$INSTDIR\data"
     RMDir /r "$INSTDIR\logs"
     RMDir /r "$INSTDIR\config"
+    RMDir /r "$INSTDIR\sites"
     RMDir "$INSTDIR"
     
     ; Remove Start Menu shortcuts

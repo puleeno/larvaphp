@@ -148,10 +148,45 @@ impl PanelState {
     }
 
     pub async fn run(self, addr: SocketAddr) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.run_inner(addr, None).await
+    }
+
+    /// Like [`run`], but stops accepting connections as soon as `shutdown`
+    /// flips to `true`, draining in-flight requests first. Used by the
+    /// Windows service bootstrap so `net stop` shuts the panel down cleanly.
+    pub async fn run_with_shutdown(
+        self,
+        addr: SocketAddr,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.run_inner(addr, Some(shutdown)).await
+    }
+
+    async fn run_inner(
+        self,
+        addr: SocketAddr,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let app = self.router();
         let listener = tokio::net::TcpListener::bind(addr).await?;
         tracing::info!("LarvaPHP Panel listening on http://{}", addr);
-        axum::serve(listener, app).await?;
+        match shutdown {
+            Some(mut rx) => {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        while !*rx.borrow() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        tracing::info!("Panel shutdown requested; draining connections");
+                    })
+                    .await?;
+            }
+            None => {
+                axum::serve(listener, app).await?;
+            }
+        }
         Ok(())
     }
 }

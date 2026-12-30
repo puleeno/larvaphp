@@ -114,9 +114,39 @@ pub async fn start_with_all(
     menu_provider: Option<Arc<dyn ModuleMenuProvider>>,
     db_path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    start_inner(addr, reloader, worker_provider, db_provider, menu_provider, db_path, None).await
+}
+
+/// Like [`start_with_all`], but stops accepting connections once `shutdown`
+/// flips to `true` (service `Stop`, or `Ctrl+C` in console mode).
+pub async fn start_with_shutdown(
+    addr: &str,
+    reloader: Option<Arc<dyn VHostReloader>>,
+    worker_provider: Option<Arc<dyn WorkerProvider>>,
+    db_provider: Option<Arc<dyn DbProvider>>,
+    menu_provider: Option<Arc<dyn ModuleMenuProvider>>,
+    db_path: &str,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    start_inner(addr, reloader, worker_provider, db_provider, menu_provider, db_path, Some(shutdown))
+        .await
+}
+
+async fn start_inner(
+    addr: &str,
+    reloader: Option<Arc<dyn VHostReloader>>,
+    worker_provider: Option<Arc<dyn WorkerProvider>>,
+    db_provider: Option<Arc<dyn DbProvider>>,
+    menu_provider: Option<Arc<dyn ModuleMenuProvider>>,
+    db_path: &str,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let socket_addr = addr.parse()?;
     let db = PanelDb::open(&std::path::PathBuf::from(db_path))?;
     let state = PanelState::new(db, reloader, worker_provider, db_provider, menu_provider);
-    state.run(socket_addr).await?;
+    match shutdown {
+        Some(rx) => state.run_with_shutdown(socket_addr, rx).await?,
+        None => state.run(socket_addr).await?,
+    }
     Ok(())
 }

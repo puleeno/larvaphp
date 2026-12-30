@@ -8,6 +8,8 @@ description = "Windows service bootstrap shared by the LarvaPHP binaries"
 
 [dependencies]
 tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
