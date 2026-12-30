@@ -132,6 +132,8 @@ impl PanelState {
             .route("/api/thirdparty/{id}", get(get_thirdparty).put(update_thirdparty).delete(delete_thirdparty))
             .route("/api/thirdparty/{id}/action", post(thirdparty_action))
             .route("/api/thirdparty/{id}/config", get(get_thirdparty_config).put(save_thirdparty_config))
+            .route("/api/components", get(list_components))
+            .route("/api/components/{key}", post(install_component_route))
             .route("/api/server/reload", post(reload_server))            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
@@ -1403,5 +1405,16 @@ async fn save_thirdparty_config(
     match result {
         Ok(()) => api_json("config saved".to_string()),
         Err(e) => api_err(&format!("save thirdparty config: {}", e)),
+    }
+}
+
+async fn list_components() -> axum::response::Json<ApiResponse<Vec<crate::modules::package_manager::Component>>> {
+    api_json(crate::modules::package_manager::components())
+}
+
+async fn install_component_route(Path(key): Path<String>) -> axum::response::Json<ApiResponse<String>> {
+    match crate::modules::package_manager::install_component(&key) {
+        Ok(msg) => api_json(msg),
+        Err(e) => api_err(&format!("install component {}: {}", key, e)),
     }
 }

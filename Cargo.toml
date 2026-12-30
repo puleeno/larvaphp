@@ -6,6 +6,8 @@ members = [
     "crates/larva-php-caddy",
     "crates/larva-php-extgen",
     "crates/larva-php-panel",
+    "crates/larva-php-desktop",
+    "crates/larva-php-service",
 ]
 
 [workspace.package]
@@ -21,6 +23,7 @@ larva-php-sys = { path = "crates/larva-php-sys" }
 larva-php-caddy = { path = "crates/larva-php-caddy" }
 larva-php-extgen = { path = "crates/larva-php-extgen" }
 larva-php-panel = { path = "crates/larva-php-panel" }
+larva-php-service = { path = "crates/larva-php-service" }
 
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["full"] }

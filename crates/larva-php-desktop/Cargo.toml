@@ -1,0 +1,12 @@
+[package]
+name = "larva-php-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced = { version = "0.13", features = ["tokio", "advanced"] }
+larva-php-panel = { path = "../larva-php-panel" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

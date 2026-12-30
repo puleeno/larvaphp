@@ -648,6 +648,53 @@ pub fn ensure_installed(software: &str) -> Result<(), String> {
     install_package(software)
 }
 
+/// A lazily-installable component for the detected OS.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Component {
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub installed: bool,
+}
+
+/// Lists installable components for the current OS. Does not install anything.
+pub fn components() -> Vec<Component> {
+    let specs: &[(&str, &str, &str)] = &[
+        ("php", "PHP", "Runtime PHP 8.2+"),
+        ("mysql", "MySQL Server", "Database server"),
+        ("nginx", "Nginx", "Web server / reverse proxy"),
+        ("redis", "Redis", "Cache / message broker"),
+        ("nodejs", "Node.js", "JavaScript runtime"),
+        ("python", "Python", "Scripting runtime"),
+        ("git", "Git", "Version control"),
+        ("curl", "cURL", "HTTP client"),
+        ("unzip", "unzip", "Archive extractor"),
+        ("phpmyadmin", "phpMyAdmin", "Database admin UI"),
+    ];
+    let mut out = Vec::new();
+    for (key, name, desc) in specs.iter().copied() {
+        let installed = binary_hint(key).iter().any(|b| is_binary_available(b))
+            || (key == "phpmyadmin" && is_binary_available("phpmyadmin"));
+        out.push(Component {
+            key: key.to_string(),
+            name: name.to_string(),
+            description: desc.to_string(),
+            installed,
+        });
+    }
+    out
+}
+
+/// Install a single component on demand (lazy, like an Android Studio component).
+/// Returns Ok(()) only when the component is installed or already present.
+pub fn install_component(key: &str) -> Result<String, String> {
+    if binary_hint(key).iter().any(|b| is_binary_available(b)) {
+        return Ok(format!("{} already installed", key));
+    }
+    install_package(key)?;
+    Ok(format!("{} installed", key))
+}
+
 fn binary_hint(software: &str) -> Vec<&'static str> {
     match software {
         "mysql" => vec!["mysqld", "mysql"],
