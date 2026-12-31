@@ -1465,6 +1465,22 @@ impl Server {
     /// `server` blocks / Apache `<VirtualHost>` / LiteSpeed vhosts). One port,
     /// many isolated document roots.
     pub async fn serve(addr: SocketAddr, vhosts: Arc<VHostRouter>) -> Result<()> {
+        Self::serve_with_shutdown(addr, vhosts, std::future::pending()).await
+    }
+
+    /// Like [`Server::serve`], but stops accepting new connections as soon as
+    /// `shutdown` resolves. In-flight connections are left to finish on their
+    /// own; the caller decides when the process goes away. The Windows
+    /// service bootstrap uses this so `net stop` drains the accept loop
+    /// instead of terminating the process mid-request.
+    pub async fn serve_with_shutdown<F>(
+        addr: SocketAddr,
+        vhosts: Arc<VHostRouter>,
+        shutdown: F,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         for v in vhosts.list() {
             v.activate();
         }
@@ -1498,8 +1514,10 @@ impl Server {
             None => None,
         };
 
+        tokio::pin!(shutdown);
         loop {
-            // Accept from either the IPv4 or IPv6 listener (whichever fires).
+            // Accept from either the IPv4 or IPv6 listener (whichever fires),
+            // or leave the loop when the shutdown future resolves.
             let accepted = {
                 let accept_v4 = listener.accept();
                 let accept_v6 = async {
@@ -1509,9 +1527,14 @@ impl Server {
                     }
                 };
                 tokio::select! {
-                    res = accept_v4 => res,
-                    res = accept_v6 => res,
+                    res = accept_v4 => Some(res),
+                    res = accept_v6 => Some(res),
+                    _ = &mut shutdown => None,
                 }
+            };
+            let Some(accepted) = accepted else {
+                info!("shutdown signal received; no longer accepting on {}", addr);
+                break;
             };
             let (stream, _) = accepted.map_err(|e| Error::Io(e))?;
             let peer_addr = stream.peer_addr().map_err(|e| Error::Io(e))?;
@@ -2082,6 +2105,7 @@ impl Server {
                     }
                 });
         }
+        Ok(())
     }
 }
 

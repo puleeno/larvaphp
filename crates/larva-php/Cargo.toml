@@ -9,6 +9,7 @@ description = "LarvaPHP - a modern PHP application server written in Rust, based
 
 [dependencies]
 larva-php-sys = { workspace = true }
+larva-php-service = { workspace = true }
 tokio = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

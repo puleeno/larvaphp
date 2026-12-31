@@ -25,6 +25,16 @@ pub fn install(software: &str) -> Result<(), String> {
     package_manager::install_package(software)
 }
 
+/// Lazily install a single component on demand (does not install anything else).
+pub fn install_component(key: &str) -> Result<String, String> {
+    package_manager::install_component(key)
+}
+
+/// List lazily-installable components for the detected OS.
+pub fn components() -> Vec<package_manager::Component> {
+    package_manager::components()
+}
+
 /// Check if a software package is already installed.
 pub fn is_installed(software: &str) -> bool {
     package_manager::is_binary_available(software)

@@ -132,6 +132,8 @@ impl PanelState {
             .route("/api/thirdparty/{id}", get(get_thirdparty).put(update_thirdparty).delete(delete_thirdparty))
             .route("/api/thirdparty/{id}/action", post(thirdparty_action))
             .route("/api/thirdparty/{id}/config", get(get_thirdparty_config).put(save_thirdparty_config))
+            .route("/api/components", get(list_components))
+            .route("/api/components/{key}", post(install_component_route))
             .route("/api/server/reload", post(reload_server))            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
@@ -146,10 +148,45 @@ impl PanelState {
     }
 
     pub async fn run(self, addr: SocketAddr) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.run_inner(addr, None).await
+    }
+
+    /// Like [`run`], but stops accepting connections as soon as `shutdown`
+    /// flips to `true`, draining in-flight requests first. Used by the
+    /// Windows service bootstrap so `net stop` shuts the panel down cleanly.
+    pub async fn run_with_shutdown(
+        self,
+        addr: SocketAddr,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.run_inner(addr, Some(shutdown)).await
+    }
+
+    async fn run_inner(
+        self,
+        addr: SocketAddr,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let app = self.router();
         let listener = tokio::net::TcpListener::bind(addr).await?;
         tracing::info!("LarvaPHP Panel listening on http://{}", addr);
-        axum::serve(listener, app).await?;
+        match shutdown {
+            Some(mut rx) => {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        while !*rx.borrow() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        tracing::info!("Panel shutdown requested; draining connections");
+                    })
+                    .await?;
+            }
+            None => {
+                axum::serve(listener, app).await?;
+            }
+        }
         Ok(())
     }
 }
@@ -1403,5 +1440,16 @@ async fn save_thirdparty_config(
     match result {
         Ok(()) => api_json("config saved".to_string()),
         Err(e) => api_err(&format!("save thirdparty config: {}", e)),
+    }
+}
+
+async fn list_components() -> axum::response::Json<ApiResponse<Vec<crate::modules::package_manager::Component>>> {
+    api_json(crate::modules::package_manager::components())
+}
+
+async fn install_component_route(Path(key): Path<String>) -> axum::response::Json<ApiResponse<String>> {
+    match crate::modules::package_manager::install_component(&key) {
+        Ok(msg) => api_json(msg),
+        Err(e) => api_err(&format!("install component {}: {}", key, e)),
     }
 }

@@ -253,11 +253,43 @@ fn print_usage(out: &mut dyn std::io::Write) {
         out,
         "  larva-php --completion <shell>      Generate shell completion (bash|zsh|fish|powershell)"
     );
+    let _ = writeln!(
+        out,
+        "  larva-php service <cmd>             Manage the Windows service \
+         (install|uninstall|status|start|stop|restart)"
+    );
     let _ = writeln!(out, "  larva-php --version                 Show version");
     let _ = writeln!(out, "  larva-php --help                    Show this help");
 }
 
+/// How this binary registers itself with the Windows SCM. The document root
+/// is derived from the executable location so the service always serves the
+/// installed default site (same values the NSIS installer used to pass to
+/// `sc.exe`).
+fn service_spec() -> larva_php_service::ServiceSpec {
+    larva_php_service::ServiceSpec {
+        name: "LarvaPHP",
+        display_name: "LarvaPHP Web Server",
+        description: "LarvaPHP v2 - Modern PHP application server written in Rust",
+        launch_arguments: |dir| {
+            vec![
+                "--root".into(),
+                dir.join("sites").join("default").into_os_string(),
+                "--addr".into(),
+                "0.0.0.0:80".into(),
+            ]
+        },
+    }
+}
+
 fn main() -> ExitCode {
+    // `service ...` subcommand: manage the Windows service this binary owns.
+    // Intercepted before clap so the positional SCRIPT never swallows it.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("service") {
+        return larva_php_service::manage(&service_spec(), &argv[2..]);
+    }
+
     let args = Args::parse();
 
     if args.help {
@@ -403,17 +435,15 @@ fn main() -> ExitCode {
         }
     }
 
-    // Initialize tracing (DEBUG when --debug is set).
-    if args.debug {
-        use tracing::Level;
-        tracing_subscriber::fmt()
-            .with_max_level(Level::DEBUG)
-            .init();
-    } else {
-        tracing_subscriber::fmt::init();
-    }
-
+    // The serving path goes through the service bootstrap: started by the
+    // Windows SCM the process runs as a service (`net start`/`net stop`
+    // work like for any other service); started by hand it is a plain
+    // console program with Ctrl+C wired to the same shutdown signal.
+    // Logging is configured inside the bootstrap so a service writes to
+    // its log file instead of the console it does not have.
     if let Some(root) = args.root {
+        return larva_php_service::run("LarvaPHP", move |ctx| {
+            larva_php_service::init_logging(&ctx, "larva-php", args.debug);
         let addr: std::net::SocketAddr = match args.addr.parse() {
             Ok(a) => a,
             Err(e) => {
@@ -513,7 +543,9 @@ fn main() -> ExitCode {
 
         // Create DB provider early so Lua modules can use larva.db.
         #[cfg(feature = "panel")]
-        let db_provider_early = larva_php::panel::PanelDbProvider::new().ok().map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn larva_php::panel::DbProvider>);
+        let panel_db_path_early = format!("{}\\data\\larva-panel.db", std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".to_string()));
+        #[cfg(feature = "panel")]
+        let db_provider_early = larva_php::panel::PanelDbProvider::new(&panel_db_path_early).ok().map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn larva_php::panel::DbProvider>);
         #[cfg(feature = "lua")]
         if let Some(dp) = &db_provider_early { larva_php::modules::lua::set_db_provider(dp.clone()); }
 
@@ -756,6 +788,24 @@ fn main() -> ExitCode {
                 (tls_cert.clone(), tls_key.clone())
             };
 
+            // Without --cert/--key there is nothing to load: point
+            // ensure_cert at a self-signed pair it can generate next to
+            // the executable (it cannot write to an empty path, which
+            // made every plain `--root` start fail with os error 3).
+            let (le_cert, le_key) = if le_cert.is_empty() || le_key.is_empty() {
+                let dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("config")))
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let _ = std::fs::create_dir_all(&dir);
+                (
+                    dir.join("http3-cert.pem").to_string_lossy().into_owned(),
+                    dir.join("http3-key.pem").to_string_lossy().into_owned(),
+                )
+            } else {
+                (le_cert, le_key)
+            };
+
             let h3_addr = std::net::SocketAddr::new(addr.ip(), addr.port()).to_string();
             match larva_php::http3::ensure_cert(&le_cert, &le_key) {
                 Ok((cert, key)) => {
@@ -863,6 +913,7 @@ fn main() -> ExitCode {
                 let panel_port = args.panel.as_deref().unwrap_or("9000");
                 let port = panel_port.parse::<u16>().unwrap_or(9000);
                 let panel_addr = format!("0.0.0.0:{}", port);
+                let panel_db_path = format!("{}\\data\\larva-panel.db", std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".to_string()));
                 tracing::info!("Starting isolated web control panel on http://{}", panel_addr);
 
                 let reloader: std::sync::Arc<dyn larva_php::panel::VHostReloader> =
@@ -904,6 +955,7 @@ fn main() -> ExitCode {
                             Some(wp),
                             db_provider_early,
                             Some(mp),
+                            &panel_db_path,
                         ))
                     }));
 
@@ -928,17 +980,39 @@ fn main() -> ExitCode {
             }
         }
 
-        // Start HTTP server
+        // Start HTTP server; the accept loop drains as soon as the
+        // service (or Ctrl+C in console mode) asks for shutdown.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            if let Err(e) = larva_php::server::Server::serve(addr, router).await {
-                eprintln!("Server error: {}", e);
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
+        let shutdown = ctx.shutdown_receiver();
+        rt.block_on(async move {
+            match larva_php::server::Server::serve_with_shutdown(
+                addr,
+                router,
+                larva_php_service::wait_for_shutdown(shutdown),
+            )
+            .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!("Server error: {}", e);
+                    ExitCode::from(1)
+                }
             }
         })
-    } else if let Some(script) = args.script {
+        });
+    }
+
+    // Non-serving modes (script runner, usage) log to the console.
+    if args.debug {
+        use tracing::Level;
+        tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .init();
+    } else {
+        tracing_subscriber::fmt::init();
+    }
+
+    if let Some(script) = args.script {
         let script_args: Vec<String> = std::env::args().skip(2).collect();
         let status = larva_php::execute_script_cli(&script, &script_args, Vec::new());
         ExitCode::from(status as u8)

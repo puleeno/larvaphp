@@ -663,6 +663,9 @@ pub fn panel_html() -> String {
             <button @click="navigate('ftp')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'ftp' }">
                 <i class="fa fa-folder-open"></i> <span>FTP Accounts</span>
             </button>
+            <button @click="navigate('vhost-templates')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'vhost-templates' }">
+                <i class="fa fa-file-code"></i> <span>VHost Templates</span>
+            </button>
             <div>
                 <button @click="usersOpen = !usersOpen" class="nav-btn w-full flex items-center justify-between">
                     <span><i class="fa fa-users"></i> Users</span>
@@ -688,9 +691,6 @@ pub fn panel_html() -> String {
                     </button>
                     <button @click="navigate('listeners')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'listeners' }">
                         <i class="fa fa-plug"></i> <span>Listeners</span>
-                    </button>
-                    <button @click="navigate('vhost-templates')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'vhost-templates' }">
-                        <i class="fa fa-file-code"></i> <span>VHost Templates</span>
                     </button>
                     <button @click="navigate('settings')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'settings' }">
                         <i class="fa fa-sliders-h"></i> <span>Settings</span>
@@ -1834,7 +1834,7 @@ pub fn panel_html() -> String {
             thirdparty: { title: 'Third-Party Services', subtitle: 'Manage MySQL, phpMyAdmin and other external services' },
             permissions: { title: 'Permissions', subtitle: 'Manage user roles and access control' },
             listeners: { title: 'Listeners', subtitle: 'Manage server listeners (OpenLiteSpeed-style)' },
-            vhost-templates: { title: 'Virtual Host Templates', subtitle: 'Manage OpenLiteSpeed-style virtual host templates' },
+            'vhost-templates': { title: 'Virtual Host Templates', subtitle: 'Manage OpenLiteSpeed-style virtual host templates' },
             mysql: { title: 'MySQL Accounts', subtitle: 'Manage MySQL database users' },
             postgres: { title: 'PostgreSQL Accounts', subtitle: 'Manage PostgreSQL database users' },
             ftp: { title: 'FTP Accounts', subtitle: 'Manage FTP users' },
