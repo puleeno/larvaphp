@@ -35,6 +35,12 @@ RequestExecutionLevel admin
 ; Installer sections
 ; ------------------------------------------------------------
 Section "LarvaPHP Panel" SecMain
+    ; Stop the services first: Windows locks the image file of a running
+    ; executable, so the File copies below would fail otherwise. The service
+    ; sections re-register (and start) them afterwards.
+    ExecWait 'net stop "LarvaPHP Panel"'
+    ExecWait 'net stop "LarvaPHP"'
+
     SetOutPath "$INSTDIR"
     File "larva-php-panel.exe"
     File "larva-php.exe"
@@ -69,27 +75,14 @@ Section "Windows Service: LarvaPHP Panel" SecService
     MessageBox MB_ICONSTOP "LarvaPHP Panel is not installed. Install the 'LarvaPHP Panel' component first."
     Abort
 service_panel_ready:
-    ; Re-create in case a previous install left the service behind
-    ExecWait 'sc.exe stop "LarvaPHP Panel"'
-    ExecWait 'sc.exe delete "LarvaPHP Panel"'
-
-    ; sc stores binPath verbatim, so the executable and the --db value must be
-    ; quoted separately. Quoting the whole line as one path makes SCM try to run
-    ; "C:\Program Files\LarvaPHP\larva-php-panel.exe --addr ..." as a file and
-    ; fail with error 2 on start. The escaped quotes below become literal quotes
-    ; in the binPath value after sc.exe parses its command line.
-    ExecWait 'sc.exe create "LarvaPHP Panel" binPath= "\"$INSTDIR\larva-php-panel.exe\" --addr 0.0.0.0:9000 --db \"$INSTDIR\data\larva-panel.db\"" start= auto DisplayName= "LarvaPHP Web Control Panel"' $0
+    ; Registration is delegated to the binary itself: it rewrites any
+    ; previous (possibly broken) entry in place, sets the description and
+    ; restart-on-failure actions, creates the data directory and starts the
+    ; service - and verifies it stays running before reporting success.
+    ExecWait '"$INSTDIR\larva-php-panel.exe" service install' $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP "Failed to register the LarvaPHP Panel service (error $0).$\r$\nThe installer may need to be run as Administrator."
+        MessageBox MB_ICONSTOP "LarvaPHP Panel service could not be installed or started (error $0).$\r$\nCheck that $INSTDIR\larva-php-panel.exe exists and that port 9000 is free; details are in $INSTDIR\logs\."
         Abort
-    ${EndIf}
-    ExecWait 'sc.exe description "LarvaPHP Panel" "LarvaPHP v2 Web Control Panel - CyberPanel/OpenLiteSpeed style GUI"'
-    ExecWait 'sc.exe failure "LarvaPHP Panel" actions= restart/5000/restart/5000/restart/5000 reset= 86400'
-
-    ; Start the service
-    ExecWait 'net start "LarvaPHP Panel"' $0
-    ${If} $0 != 0
-        MessageBox MB_ICONSTOP "LarvaPHP Panel service could not be started (error $0).$\r$\nCheck that $INSTDIR\larva-php-panel.exe exists and that port 9000 is free."
     ${EndIf}
 SectionEnd
 
@@ -98,25 +91,13 @@ Section "Windows Service: LarvaPHP (main)" SecMainService
     MessageBox MB_ICONSTOP "LarvaPHP main binary is not installed. Install the 'LarvaPHP Panel' component first."
     Abort
 service_main_ready:
-    ; Re-create in case a previous install left the service behind
-    ExecWait 'sc.exe stop "LarvaPHP"'
-    ExecWait 'sc.exe delete "LarvaPHP"'
-
-    ; Quote the executable path separately: $INSTDIR may contain spaces.
-    ; The main server needs an explicit --root (otherwise it exits with the
-    ; usage message, code 1) and must NOT share the panel's port 9000.
-    ExecWait 'sc.exe create "LarvaPHP" binPath= "\"$INSTDIR\larva-php.exe\" --root \"$INSTDIR\sites\default\" --addr 0.0.0.0:80" start= auto DisplayName= "LarvaPHP Web Server"' $0
+    ; Same delegation as the panel section: the binary registers itself
+    ; (ImagePath, --root web root on port 80, restart-on-failure) and
+    ; verifies the service actually stays running.
+    ExecWait '"$INSTDIR\larva-php.exe" service install' $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP "Failed to register the LarvaPHP service (error $0).$\r$\nThe installer may need to be run as Administrator."
+        MessageBox MB_ICONSTOP "LarvaPHP service could not be installed or started (error $0).$\r$\nCheck that $INSTDIR\larva-php.exe exists, that $INSTDIR\sites\default is present and that port 80 is free; details are in $INSTDIR\logs\."
         Abort
-    ${EndIf}
-    ExecWait 'sc.exe description "LarvaPHP" "LarvaPHP v2 - Modern PHP application server written in Rust"'
-    ExecWait 'sc.exe failure "LarvaPHP" actions= restart/5000/restart/5000/restart/5000 reset= 86400'
-
-    ; Start the service
-    ExecWait 'net start "LarvaPHP"' $0
-    ${If} $0 != 0
-        MessageBox MB_ICONSTOP "LarvaPHP service could not be started (error $0).$\r$\nCheck that $INSTDIR\larva-php.exe exists, that $INSTDIR\sites\default is present and that port 80 is free."
     ${EndIf}
 SectionEnd
 
@@ -146,11 +127,14 @@ SectionEnd
 ; Uninstaller sections
 ; ------------------------------------------------------------
 Section Uninstall
-    ; Stop and remove Windows services
-    ExecWait 'net stop "LarvaPHP"'
-    ExecWait 'sc.exe delete "LarvaPHP"'
-    ExecWait 'net stop "LarvaPHP Panel"'
-    ExecWait 'sc.exe delete "LarvaPHP Panel"'
+    ; Stop and remove Windows services via the binaries themselves (the
+    ; binary must still exist at this point; files are deleted below).
+    IfFileExists "$INSTDIR\larva-php.exe" 0 uninstall_skip_main
+        ExecWait '"$INSTDIR\larva-php.exe" service uninstall'
+    uninstall_skip_main:
+    IfFileExists "$INSTDIR\larva-php-panel.exe" 0 uninstall_skip_panel
+        ExecWait '"$INSTDIR\larva-php-panel.exe" service uninstall'
+    uninstall_skip_panel:
     
     ; Remove files
     Delete "$INSTDIR\larva-php-panel.exe"
