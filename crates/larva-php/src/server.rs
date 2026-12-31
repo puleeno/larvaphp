@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::io::Write;
 use bytes::Bytes;
 use flate2::{write::GzEncoder, Compression};
@@ -835,7 +835,10 @@ impl Server {
             .status(status_code)
             .header("server", "LarvaPHP")
             .header("x-content-type-options", "nosniff");
-        if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("x-frame-options")) {
+        if !final_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-frame-options"))
+        {
             builder = builder.header("x-frame-options", "SAMEORIGIN");
         }
 
@@ -1237,6 +1240,7 @@ impl Server {
             Arc::new(self.workers_with_request_matcher.read().unwrap().clone());
         let server_php_ini: Arc<HashMap<String, String>> = Arc::new(self.php_ini.clone());
         let server_edge_cache = self.edge_cache.clone();
+        let server_htaccess = self.htaccess.clone();
         #[cfg(feature = "proxy")]
         let server_proxy = self.proxy.clone();
 
@@ -1273,6 +1277,7 @@ impl Server {
             let workers = server_workers.clone();
             let php_ini = server_php_ini.clone();
             let edge_cache = server_edge_cache.clone();
+            let htaccess = server_htaccess.clone();
             #[cfg(feature = "proxy")]
             let proxy_table = server_proxy.clone();
 
@@ -1317,6 +1322,7 @@ impl Server {
                             #[cfg(feature = "proxy")]
                             let proxy_table = proxy_table.clone();
                             let client_ip = peer_addr.ip().to_string();
+                            let htaccess = htaccess.clone();
                             async move {
                                 if !registered {
                                     return Ok::<Response<HttpResponseBody>, hyper::Error>(
@@ -1474,7 +1480,10 @@ impl Server {
                         .map(|e| e.to_string_lossy() != "php")
                         .unwrap_or(false);
                     if is_static {
-                        if let Some((status, headers, body)) = self.custom_error_parts(404) {
+                        if let Some((status, headers, body)) = htaccess
+                            .as_ref()
+                            .and_then(|ht| ht.serve_error_document(404, &root))
+                        {
                             return Ok(box_full_response(build_response(
                                 status,
                                 headers,
@@ -1497,7 +1506,10 @@ impl Server {
         };
 
         let Some(path) = script_path else {
-            if let Some((status, headers, body)) = self.custom_error_parts(404) {
+            if let Some((status, headers, body)) = htaccess
+                .as_ref()
+                .and_then(|ht| ht.serve_error_document(404, &root))
+            {
                 return Ok(box_full_response(build_response(
                     status,
                     headers,

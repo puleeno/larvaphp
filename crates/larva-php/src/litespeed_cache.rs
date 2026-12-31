@@ -984,11 +984,11 @@ impl PhpContextAdapter {
         let mut cookies = BTreeMap::new();
         let mut headers = BTreeMap::new();
 
-        // Extract cookies from env
-        for (k, v) in env {
+        // Extract cookies from env (PreparedEnv/PhpContext use CGI names like HTTP_COOKIE).
+        for (k, v) in env.iter() {
             let key = String::from_utf8_lossy(k).to_string();
             let val = String::from_utf8_lossy(v).to_string();
-            if key.eq_ignore_ascii_case("cookie") {
+            if key.eq_ignore_ascii_case("HTTP_COOKIE") || key.eq_ignore_ascii_case("COOKIE") {
                 // Parse cookies
                 for part in val.split(';') {
                     if let Some((name, value)) = part.trim().split_once('=') {
