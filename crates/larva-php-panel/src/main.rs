@@ -54,6 +54,12 @@ fn main() -> ExitCode {
     larva_php_service::run(SERVICE_NAME, move |ctx| {
         larva_php_service::init_logging(&ctx, "larva-php-panel", false);
 
+        // Launch-time OS dependency self-check: verify the VC++ runtime and
+        // the active PHP embed layout, and invite an offline repair before
+        // the panel serves anything (dialogs only in interactive sessions;
+        // as a service the invitation is shown by the dashboard banner).
+        larva_php_panel::installer::deps::startup_check();
+
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("larva-panel")

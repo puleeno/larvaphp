@@ -1,5 +1,6 @@
 //! Cross-platform OS package manager + binary download fallback.
 
+pub mod deps;
 pub mod download;
 pub mod os;
 pub mod services;

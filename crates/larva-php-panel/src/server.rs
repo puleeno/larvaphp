@@ -134,7 +134,9 @@ impl PanelState {
             .route("/api/thirdparty/{id}/config", get(get_thirdparty_config).put(save_thirdparty_config))
             .route("/api/components", get(list_components))
             .route("/api/components/{key}", post(install_component_route))
-            .route("/api/server/reload", post(reload_server))            .route("/api/auth/login", post(login))
+            .route("/api/server/reload", post(reload_server))
+            .route("/api/deps", get(deps_report))
+            .route("/api/deps/repair", post(deps_repair))            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
             .fallback(spa_fallback)
@@ -857,6 +859,23 @@ async fn me(State(state): State<PanelState>, req: axum::http::Request<axum::body
 async fn reload_server(State(state): State<PanelState>) -> Json<ApiResponse<String>> {
     state.reload_vhosts();
     Json(ApiResponse { success: true, data: Some("reloaded".into()), error: None })
+}
+
+// ----------------------------------------------------------------------------
+// Dependency self-check (see installer::deps)
+// ----------------------------------------------------------------------------
+
+/// Current OS/PHP dependency status, used by the dashboard banner.
+async fn deps_report() -> Json<ApiResponse<crate::installer::deps::DepsReport>> {
+    api_json(crate::installer::deps::check())
+}
+
+/// Repair missing dependencies from the offline bundles the installer
+/// laid down. UI-dependent actions (re-running the component installer)
+/// are refused here: the panel has no visible desktop in service mode.
+async fn deps_repair() -> Json<ApiResponse<Vec<crate::installer::deps::RepairOutcome>>> {
+    let report = crate::installer::deps::check();
+    api_json(crate::installer::deps::repair(&report, false))
 }
 
 // ============================================================================

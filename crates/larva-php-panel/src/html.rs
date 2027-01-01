@@ -568,6 +568,40 @@ pub fn panel_html() -> String {
     </style>
 </head>
 <body x-data="larvaPanel()" x-init="init()" @keydown.escape.window="closeModal()" class="min-h-screen">
+
+    <!-- Launch-time dependency self-check invitation (installer::deps).
+         Shown when the panel runs as a service and cannot open a native
+         startup dialog; repairs run from the offline install bundles. -->
+    <div x-cloak x-show="depsMissing.length > 0 && !depsDismissed"
+         x-transition:enter="transition ease-out duration-200"
+         x-transition:enter-start="opacity-0 translate-y-2"
+         x-transition:enter-end="opacity-100 translate-y-0"
+         class="fixed bottom-4 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bg-white border border-amber-400 rounded-lg shadow-2xl p-4">
+        <div class="flex items-start gap-3">
+            <span class="text-amber-500 text-xl leading-none mt-0.5">⚠</span>
+            <div class="flex-1 min-w-0">
+                <p class="font-semibold text-gray-800 text-sm">Missing system components</p>
+                <ul class="mt-1.5 text-xs text-gray-600 list-disc list-inside space-y-0.5">
+                    <template x-for="d in depsMissing" :key="d.id">
+                        <li x-text="d.title"></li>
+                    </template>
+                </ul>
+                <p x-show="depsMsg" x-text="depsMsg" class="mt-2 text-xs text-gray-500 break-words"></p>
+                <div class="mt-3 flex gap-2">
+                    <button @click="repairDeps()" :disabled="depsFixing"
+                            class="bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-medium px-3 py-1.5 rounded">
+                        <span x-show="!depsFixing">Repair now</span>
+                        <span x-show="depsFixing">Repairing…</span>
+                    </button>
+                    <button @click="depsDismissed = true"
+                            class="text-gray-400 hover:text-gray-600 text-xs px-3 py-1.5">
+                        Dismiss
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
 <div x-cloak x-show="showLogin" class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900">
   <div class="bg-white rounded-lg p-8 w-96 shadow-xl">
     <h2 class="text-xl font-bold mb-4">LarvaPHP Panel Login</h2>
@@ -686,6 +720,9 @@ pub fn panel_html() -> String {
                     <i class="fa" :class="systemOpen ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
                 </button>
                 <div x-show="systemOpen" x-transition class="pl-4 space-y-1 mt-1">
+                    <button @click="navigate('installer')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'installer' }">
+                        <i class="fa fa-puzzle-piece"></i> <span>Installer</span>
+                    </button>
                     <button @click="navigate('thirdparty')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'thirdparty' }">
                         <i class="fa fa-download"></i> <span>Thirdparty Services</span>
                     </button>
@@ -1921,6 +1958,10 @@ pub fn panel_html() -> String {
                 installerBusy: false,
                 installerMsg: '',
                 installerOk: true,
+                depsMissing: [],
+                depsFixing: false,
+                depsMsg: '',
+                depsDismissed: false,
                 mysqlAccounts: [],
                 mysqlForm: { username: '', password: '', host: 'localhost' },
                 mysqlMsg: '',
@@ -2029,6 +2070,34 @@ pub fn panel_html() -> String {
                     this.alertTimer = setTimeout(() => { this.alert = null; }, 4500);
                 },
 
+                // Launch-time dependency self-check (installer::deps): the
+                // dashboard carries the repair invitation when the panel
+                // runs as a service and cannot show a native dialog.
+                async checkDeps() {
+                    try {
+                        const r = await this.api('/deps');
+                        this.depsMissing = (r.data && r.data.missing) || [];
+                    } catch (e) { /* not authenticated yet: ignore */ }
+                },
+                async repairDeps() {
+                    if (this.depsFixing) return;
+                    this.depsFixing = true;
+                    this.depsMsg = '';
+                    try {
+                        const r = await this.api('/deps/repair', 'POST');
+                        const outcomes = r.data || [];
+                        this.depsMsg = outcomes.map(o => (o.ok ? '✓ ' : '✗ ') + o.message).join(' · ');
+                        await this.checkDeps();
+                        if (this.depsMissing.length === 0) {
+                            this.depsDismissed = true;
+                            this.showAlert('Missing components repaired', 'success');
+                        } else {
+                            this.showAlert('Some components are still missing', 'error');
+                        }
+                    } catch (e) { this.showAlert('Repair failed: ' + e.message, 'error'); }
+                    finally { this.depsFixing = false; }
+                },
+
                 async doLogin() {
                     this.loginError = '';
                     try {
@@ -2072,7 +2141,8 @@ pub fn panel_html() -> String {
                             this.fetchWebsites(),
                             this.fetchSsl(),
                             this.fetchWorkers(),
-                            this.fetchUsers()
+                            this.fetchUsers(),
+                            this.checkDeps()
                         ]);
                     } finally {
                         setTimeout(() => { this.isRefreshing = false; }, 350);
