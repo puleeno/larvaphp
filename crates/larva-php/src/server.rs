@@ -54,6 +54,12 @@ pub fn box_full_response(resp: Response<Full<Bytes>>) -> Response<HttpResponseBo
     resp.map(|body| body.map_err(|never| match never {}).boxed())
 }
 
+/// Request-body bound for proxied requests on the TCP path. The proxy check
+/// runs before virtual-host selection, so it has no vhost `max_body_size` to
+/// read; this matches the per-vhost default (10 MB).
+#[cfg(feature = "proxy")]
+const PROXY_MAX_BODY: u64 = 10 * 1024 * 1024;
+
 /// A connection accepted by the TCP listener, optionally wrapped in TLS.
 /// This lets the request handler stay identical for plain HTTP and HTTPS.
 enum ConnectionStream {
@@ -292,6 +298,11 @@ impl RateLimiter {
 /// [`add`] / [`remove`] so the control panel can manage sites at runtime.
 pub struct VHostRouter {
     vhosts: RwLock<Vec<Arc<Server>>>,
+    /// Optional reverse-proxy routes checked before virtual-host selection
+    /// (CLI `--proxy` flags plus the panel-written `config/proxy-routes`
+    /// file). Hot-swappable so GUI edits apply without a restart.
+    #[cfg(feature = "proxy")]
+    proxy: RwLock<Option<Arc<crate::proxy::ProxyTable>>>,
 }
 
 impl VHostRouter {
@@ -301,7 +312,28 @@ impl VHostRouter {
     pub fn new(vhosts: Vec<Arc<Server>>) -> Self {
         Self {
             vhosts: RwLock::new(vhosts),
+            #[cfg(feature = "proxy")]
+            proxy: RwLock::new(None),
         }
+    }
+
+    /// Install (or, with `None`, clear) the reverse-proxy table that is
+    /// checked before virtual-host selection on the TCP path.
+    #[cfg(feature = "proxy")]
+    pub fn set_proxy(&self, proxy: Option<Arc<crate::proxy::ProxyTable>>) {
+        *self.proxy.write().unwrap() = proxy;
+    }
+
+    /// Find a reverse-proxy route for a request `Host` header. Checked
+    /// before [`find_vhost`] so a proxied domain wins even when a website
+    /// with the same domain exists (Caddy `reverse_proxy` semantics).
+    #[cfg(feature = "proxy")]
+    pub fn proxy_route(&self, authority: &str) -> Option<Arc<crate::proxy::ProxyRoute>> {
+        self.proxy
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|table| table.lookup(authority))
     }
 
     /// Convenience constructor for the single-vhost (v1) case.
@@ -1552,6 +1584,39 @@ impl Server {
                             let vhosts = vhosts.clone();
                             let client_ip = peer_addr.ip().to_string();
                             async move {
+                                // Reverse proxy: match on the request Host BEFORE
+                                // virtual-host selection so a proxied domain wins
+                                // even when a website with the same domain exists
+                                // (Caddy reverse_proxy semantics). ACME HTTP-01
+                                // challenges stay on the local server. Responses
+                                // stream so SSE and large downloads work.
+                                #[cfg(feature = "proxy")]
+                                if !is_acme_challenge_path(
+                                    req.uri()
+                                        .path_and_query()
+                                        .map(|pq| pq.as_str())
+                                        .unwrap_or(""),
+                                ) {
+                                    let authority = req
+                                        .headers()
+                                        .get("host")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("");
+                                    if let Some(route) = vhosts.proxy_route(authority) {
+                                        return Ok::<Response<HttpResponseBody>, hyper::Error>(
+                                            crate::proxy::handle_tcp(
+                                                route,
+                                                req,
+                                                &client_ip,
+                                                false,
+                                                PROXY_MAX_BODY,
+                                            )
+                                            .await,
+                                        );
+                                    }
+                                }
+
+                                let response = async move {
                                 // Resolve the virtual host by Host header
                                 // (HTTP/1.1 and HTTP/2 both carry it). Falls back
                                 // to the default vhost when nothing matches.
