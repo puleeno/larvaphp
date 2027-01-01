@@ -1,5 +1,10 @@
-; LarvaPHP Web Control Panel Installer
-; NSIS script for Windows installation with service setup
+; LarvaPHP Web Server Installer
+; Component-based NSIS script: required core + selectable PHP embed
+; runtimes (one component per version) + optional services/extras.
+;
+; Activation rule: sections run in declaration order, so when several PHP
+; components are selected the LAST one declared (8.4) becomes the active
+; runtime. See installer/README.md for staging the build inputs.
 
 !include "MUI2.nsh"
 !include "x64.nsh"
@@ -32,12 +37,37 @@ RequestExecutionLevel admin
 !insertmacro MUI_LANGUAGE "English"
 
 ; ------------------------------------------------------------
+; Make <VER> the active PHP runtime.
+;
+; The embedded shim resolves php8.dll from the executable's directory
+; (that is also where the OS loader looks for the import table), so the
+; version's top-level DLLs - php8.dll plus the extension dependencies
+; (icu*, libssl, ...) - are copied next to the binaries. Extensions are
+; loaded from the version folder via an absolute extension_dir, and
+; php.active records the choice for the panel's dependency check.
+; ------------------------------------------------------------
+!macro ActivatePhpVersion VER
+    DetailPrint "Activating PHP ${VER} as the active runtime"
+    SetOutPath "$INSTDIR"
+    ; copy /y handles wildcards and overwrites in one call
+    ExecWait 'cmd.exe /c copy /y "$INSTDIR\php\${VER}\*.dll" "$INSTDIR" >nul'
+    ExecWait 'cmd.exe /c copy /y "$INSTDIR\php\${VER}\php.ini" "$INSTDIR\php.ini" >nul'
+    WriteINIStr "$INSTDIR\php.ini" "PHP" "extension_dir" "$INSTDIR\php\${VER}\ext"
+    FileOpen $0 "$INSTDIR\php.active" w
+    FileWrite $0 "${VER}"
+    FileClose $0
+!macroend
+
+; ------------------------------------------------------------
 ; Installer sections
 ; ------------------------------------------------------------
-Section "LarvaPHP Panel" SecMain
+Section "LarvaPHP Core" SecCore
+    ; Required: everything else layers on top of the binaries.
+    SectionIn RO
+
     ; Stop the services first: Windows locks the image file of a running
-    ; executable, so the File copies below would fail otherwise. The service
-    ; sections re-register (and start) them afterwards.
+    ; executable, so the File copies below would fail otherwise. The
+    ; service sections re-register (and start) them afterwards.
     ExecWait 'net stop "LarvaPHP Panel"'
     ExecWait 'net stop "LarvaPHP"'
 
@@ -45,7 +75,24 @@ Section "LarvaPHP Panel" SecMain
     File "larva-php-panel.exe"
     File "larva-php.exe"
     WriteUninstaller "$INSTDIR\uninstall.exe"
-    
+
+    ; Keep a copy of the component installer next to the binaries so the
+    ; panel's launch-time dependency check can re-invoke it (the repair
+    ; invitation) without needing the original download. Guard against
+    ; self-copy when the setup is re-run from $INSTDIR itself.
+    ${If} $EXEPATH != "$INSTDIR\larva-php-setup.exe"
+        CopyFiles /SILENT "$EXEPATH" "$INSTDIR\larva-php-setup.exe"
+    ${EndIf}
+
+    ; VC++ 2015-2022 runtime, carried offline: php8.dll links against
+    ; VCRUNTIME140.dll and a clean machine does not have it.
+    SetOutPath "$INSTDIR\redist"
+    File /nonfatal "redist\vc_redist.x64.exe"
+    IfFileExists "$INSTDIR\redist\vc_redist.x64.exe" 0 vc_redist_done
+        DetailPrint "Installing Microsoft Visual C++ runtime..."
+        ExecWait '"$INSTDIR\redist\vc_redist.x64.exe" /install /quiet /norestart'
+    vc_redist_done:
+
     ; Create data directory
     CreateDirectory "$INSTDIR\data"
     CreateDirectory "$INSTDIR\logs"
@@ -59,10 +106,7 @@ Section "LarvaPHP Panel" SecMain
     FileWrite $0 '<?php phpinfo(); ?>'
     FileClose $0
 default_index_done:
-    
-    ; Add to PATH (user can add manually via System Properties)
-    ; ExecWait 'setx PATH "%PATH%;$INSTDIR" /M'
-    
+
     ; Create registry uninstall info
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "DisplayName" "LarvaPHP Web Server"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "UninstallString" `"$INSTDIR\uninstall.exe"`
@@ -70,9 +114,29 @@ default_index_done:
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP" "Publisher" "LarvaPHP"
 SectionEnd
 
+; ------------------------------------------------------------
+; PHP embed components - one per bundled version. A version whose
+; payload was not staged at build time is simply not offered.
+; ------------------------------------------------------------
+!ifexist "php\8.3\php8.dll"
+Section "PHP 8.3 embed (NTS x64)" SecPhp83
+    SetOutPath "$INSTDIR\php\8.3"
+    File /r "php\8.3\*.*"
+    !insertmacro ActivatePhpVersion 8.3
+SectionEnd
+!endif
+
+!ifexist "php\8.4\php8.dll"
+Section "PHP 8.4 embed (NTS x64)" SecPhp84
+    SetOutPath "$INSTDIR\php\8.4"
+    File /r "php\8.4\*.*"
+    !insertmacro ActivatePhpVersion 8.4
+SectionEnd
+!endif
+
 Section "Windows Service: LarvaPHP Panel" SecService
     IfFileExists "$INSTDIR\larva-php-panel.exe" service_panel_ready
-    MessageBox MB_ICONSTOP "LarvaPHP Panel is not installed. Install the 'LarvaPHP Panel' component first."
+    MessageBox MB_ICONSTOP "LarvaPHP Panel is not installed. Install the 'LarvaPHP Core' component first."
     Abort
 service_panel_ready:
     ; Registration is delegated to the binary itself: it rewrites any
@@ -88,7 +152,7 @@ SectionEnd
 
 Section "Windows Service: LarvaPHP (main)" SecMainService
     IfFileExists "$INSTDIR\larva-php.exe" service_main_ready
-    MessageBox MB_ICONSTOP "LarvaPHP main binary is not installed. Install the 'LarvaPHP Panel' component first."
+    MessageBox MB_ICONSTOP "LarvaPHP main binary is not installed. Install the 'LarvaPHP Core' component first."
     Abort
 service_main_ready:
     ; Same delegation as the panel section: the binary registers itself
@@ -110,7 +174,7 @@ Section "MySQL Server" SecMySQL
     ${Else}
         DetailPrint "MySQL package manager not found. MySQL must be installed manually."
     ${EndIf}
-    
+
     ; Set up MySQL as a Windows service
     ExecWait 'sc.exe config "MySQL80" start= auto'
     ExecWait 'net start "MySQL80"'
@@ -135,22 +199,34 @@ Section Uninstall
     IfFileExists "$INSTDIR\larva-php-panel.exe" 0 uninstall_skip_panel
         ExecWait '"$INSTDIR\larva-php-panel.exe" service uninstall'
     uninstall_skip_panel:
-    
+
     ; Remove files
     Delete "$INSTDIR\larva-php-panel.exe"
     Delete "$INSTDIR\larva-php.exe"
+    Delete "$INSTDIR\larva-php-setup.exe"
     Delete "$INSTDIR\uninstall.exe"
+
+    ; PHP runtime layout: version folders, the active copies in the app
+    ; directory (php8.dll, php.ini, php.active and the extension
+    ; dependency DLLs activated from the version folder) and the redist.
+    RMDir /r "$INSTDIR\php"
+    RMDir /r "$INSTDIR\redist"
+    Delete "$INSTDIR\php.ini"
+    Delete "$INSTDIR\php.active"
+    Delete "$INSTDIR\php8.dll"
+    Delete "$INSTDIR\*.dll"
+
     RMDir /r "$INSTDIR\data"
     RMDir /r "$INSTDIR\logs"
     RMDir /r "$INSTDIR\config"
     RMDir /r "$INSTDIR\sites"
     RMDir "$INSTDIR"
-    
+
     ; Remove Start Menu shortcuts
     Delete "$SMPROGRAMS\LarvaPHP\LarvaPHP Panel.lnk"
     Delete "$SMPROGRAMS\LarvaPHP\Uninstall LarvaPHP.lnk"
     RMDir "$SMPROGRAMS\LarvaPHP"
-    
+
     ; Remove registry
     DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LarvaPHP"
 SectionEnd
@@ -158,14 +234,22 @@ SectionEnd
 ; ------------------------------------------------------------
 ; Custom messages
 ; ------------------------------------------------------------
-LangString DESC_SecMain ${LANG_ENGLISH} "LarvaPHP Web Server application (panel + main binary)"
+LangString DESC_SecCore ${LANG_ENGLISH} "LarvaPHP binaries, Microsoft Visual C++ runtime, default site and directories (required)"
 LangString DESC_SecService ${LANG_ENGLISH} "Install LarvaPHP Panel as a Windows service (auto-start, port 9000)"
 LangString DESC_SecMainService ${LANG_ENGLISH} "Install LarvaPHP main binary as a Windows service (auto-start)"
 LangString DESC_SecMySQL ${LANG_ENGLISH} "Install MySQL Server via package manager"
 LangString DESC_SecShortcuts ${LANG_ENGLISH} "Create Start Menu shortcuts"
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-!insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(DESC_SecMain)
+!insertmacro MUI_DESCRIPTION_TEXT ${SecCore} $(DESC_SecCore)
+!ifexist "php\8.3\php8.dll"
+    LangString DESC_SecPhp83 ${LANG_ENGLISH} "PHP 8.3 embed runtime (NTS x64) in \$INSTDIR\php\8.3. Select only this to run PHP 8.3."
+!insertmacro MUI_DESCRIPTION_TEXT ${SecPhp83} $(DESC_SecPhp83)
+!endif
+!ifexist "php\8.4\php8.dll"
+    LangString DESC_SecPhp84 ${LANG_ENGLISH} "PHP 8.4 embed runtime (NTS x64) in \$INSTDIR\php\8.4. With several PHP components selected, the last one in this list becomes active."
+!insertmacro MUI_DESCRIPTION_TEXT ${SecPhp84} $(DESC_SecPhp84)
+!endif
 !insertmacro MUI_DESCRIPTION_TEXT ${SecService} $(DESC_SecService)
 !insertmacro MUI_DESCRIPTION_TEXT ${SecMainService} $(DESC_SecMainService)
 !insertmacro MUI_DESCRIPTION_TEXT ${SecMySQL} $(DESC_SecMySQL)

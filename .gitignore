@@ -21,3 +21,7 @@ installer/*.nsh
 *.db
 *.db-shm
 *.db-wal
+
+# Offline component bundles staged for the installer (see installer/README.md)
+installer/php/
+installer/redist/

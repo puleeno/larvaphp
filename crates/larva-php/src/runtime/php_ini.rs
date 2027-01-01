@@ -5,7 +5,9 @@
 //!
 //! Resolution order (first non-empty wins):
 //!   1. [`EnvResolver`]        — `LARVA_PHP_INI` / `PHPRC`
-//!   2. [`PathResolver`]       — scan well-known install directories
+//!   2. [`PathResolver`]       — the executable's directory (component
+//!                               install layout), then well-known install
+//!                               directories
 //!   3. [`IniEntriesResolver`] — built-in defaults (opcache, extensions)
 
 use std::path::PathBuf;
@@ -67,6 +69,16 @@ pub struct PathResolver;
 impl PhpIniResolver for PathResolver {
     fn resolve(&self) -> PhpIniConfig {
         let mut candidates: Vec<PathBuf> = Vec::new();
+
+        // The component installer places php.ini next to the executable
+        // (activation copies the selected version's php.ini into $INSTDIR).
+        // Prefer it over any system-wide PHP install so the bundled runtime
+        // and its extension_dir are the ones actually used.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.to_path_buf());
+            }
+        }
 
         // Windows: the standard PHP install layout.
         #[cfg(windows)]
