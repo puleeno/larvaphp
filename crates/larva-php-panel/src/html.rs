@@ -680,21 +680,21 @@ pub fn panel_html() -> String {
             <button @click="navigate('files')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'files' }">
                 <i class="fa fa-folder"></i> <span>File Manager</span>
             </button>
-            <div>
+            <div x-show="pkgOk('mysql') || pkgOk('postgresql')">
                 <button @click="dbOpen = !dbOpen" class="nav-btn w-full flex items-center justify-between">
                     <span><i class="fa fa-database"></i> Databases</span>
                     <i class="fa" :class="dbOpen ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
                 </button>
                 <div x-show="dbOpen" x-transition class="pl-4 space-y-1 mt-1">
-                    <button @click="navigate('mysql')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'mysql' }">
+                    <button x-show="pkgOk('mysql')" @click="navigate('mysql')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'mysql' }">
                         <i class="fa fa-server" style="color:#00758f"></i> <span>MySQL</span>
                     </button>
-                    <button @click="navigate('postgres')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'postgres' }">
+                    <button x-show="pkgOk('postgresql')" @click="navigate('postgres')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'postgres' }">
                         <i class="fa fa-database" style="color:#336791"></i> <span>PostgreSQL</span>
                     </button>
                 </div>
             </div>
-            <button @click="navigate('ftp')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'ftp' }">
+            <button x-show="pkgOk('ftp')" @click="navigate('ftp')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'ftp' }">
                 <i class="fa fa-folder-open"></i> <span>FTP Accounts</span>
             </button>
             <button @click="navigate('vhost-templates')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'vhost-templates' }">
@@ -1473,6 +1473,206 @@ pub fn panel_html() -> String {
                 </div>
             </div>
 
+            <!-- Installer -->
+            <div x-cloak x-show="currentPage === 'installer'"
+                 x-transition:enter="transition ease-out duration-300"
+                 x-transition:enter-start="opacity-0 translate-y-3"
+                 x-transition:enter-end="opacity-100 translate-y-0"
+                 class="space-y-5">
+                <div class="flex flex-wrap justify-between items-center gap-3">
+                    <div class="text-sm text-slate-500" x-text="installerServices.length + ' package(s)'"></div>
+                    <button @click="loadInstaller()" :disabled="installerBusy" class="btn-default inline-flex items-center gap-2">
+                        <i class="fa fa-sync"></i> Refresh
+                    </button>
+                </div>
+                <div x-show="installerMsg" class="text-sm" :class="installerOk ? 'text-green-600' : 'text-red-600'" x-text="installerMsg"></div>
+                <div class="fancy-card">
+                    <div class="table-wrapper">
+                        <table>
+                            <thead><tr><th>Package</th><th>Description</th><th>Status</th><th></th></tr></thead>
+                            <tbody>
+                                <template x-for="s in installerServices" :key="s.id">
+                                    <tr>
+                                        <td class="font-mono text-sm font-semibold text-slate-900" x-text="s.name"></td>
+                                        <td class="text-sm text-slate-500" x-text="s.description"></td>
+                                        <td>
+                                            <span class="badge" :class="s.installed ? 'badge-success' : 'badge-default'"
+                                                  x-text="s.installed ? 'installed' : 'not installed'"></span>
+                                        </td>
+                                        <td class="whitespace-nowrap text-right">
+                                            <button x-show="!s.installed" @click="installService(s.id)" :disabled="installerBusy"
+                                                    class="text-php-violet text-sm mr-3">Install</button>
+                                            <button x-show="s.installed" @click="uninstallService(s.id)" :disabled="installerBusy"
+                                                    class="text-red-600 text-sm">Uninstall</button>
+                                        </td>
+                                    </tr>
+                                </template>
+                                <tr x-show="installerServices.length === 0">
+                                    <td colspan="4" class="text-center text-slate-400 py-6">Loading…</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="text-xs text-slate-400">
+                    Installs run through the OS package manager (winget/choco on Windows, apt/dnf/brew
+                    elsewhere) and can take several minutes. Packages without an automatic mapping must
+                    be installed manually &mdash; the panel detects them once present.
+                </div>
+            </div>
+
+            <!-- MySQL Accounts -->
+            <div x-cloak x-show="currentPage === 'mysql'"
+                 x-transition:enter="transition ease-out duration-300"
+                 x-transition:enter-start="opacity-0 translate-y-3"
+                 x-transition:enter-end="opacity-100 translate-y-0"
+                 class="space-y-5">
+                <div class="text-sm text-slate-500" x-text="mysqlAccounts.length + ' account(s)'"></div>
+                <div x-show="mysqlMsg" class="text-sm" :class="mysqlOk ? 'text-green-600' : 'text-red-600'" x-text="mysqlMsg"></div>
+                <div class="fancy-card p-4">
+                    <form @submit.prevent="createMysqlAccount()" class="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+                        <div class="form-group">
+                            <label class="form-label">Username</label>
+                            <input type="text" class="input-default font-mono" x-model="mysqlForm.username" placeholder="app_user" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Password</label>
+                            <input type="password" class="input-default font-mono" x-model="mysqlForm.password" placeholder="At least 6 characters" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Host</label>
+                            <input type="text" class="input-default font-mono" x-model="mysqlForm.host" placeholder="localhost">
+                        </div>
+                        <button type="submit" class="btn-primary px-6">Create Account</button>
+                    </form>
+                </div>
+                <div class="fancy-card">
+                    <div class="table-wrapper">
+                        <table>
+                            <thead><tr><th>Username</th><th>Host</th><th></th></tr></thead>
+                            <tbody>
+                                <template x-for="a in mysqlAccounts" :key="a.username + '@' + (a.host || '')">
+                                    <tr>
+                                        <td class="font-mono text-sm font-semibold text-slate-900" x-text="a.username"></td>
+                                        <td class="font-mono text-xs" x-text="a.host || '—'"></td>
+                                        <td class="text-right">
+                                            <button @click="deleteMysqlAccount(a.username)" class="text-red-600 text-sm">Delete</button>
+                                        </td>
+                                    </tr>
+                                </template>
+                                <tr x-show="mysqlAccounts.length === 0">
+                                    <td colspan="3" class="text-center text-slate-400 py-6">No MySQL accounts yet.</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="text-xs text-slate-400">
+                    Each account gets its own database named after it, with full privileges on that
+                    database only. Requires the <code class="font-mono">mysql</code> client and a
+                    running server, connected as <code class="font-mono">root</code> with no password
+                    (what the panel's own MySQL provision uses). If your root has a password, set
+                    <code class="font-mono">MYSQL_PWD</code> in the panel service's environment.
+                </div>
+            </div>
+
+            <!-- PostgreSQL Accounts -->
+            <div x-cloak x-show="currentPage === 'postgres'"
+                 x-transition:enter="transition ease-out duration-300"
+                 x-transition:enter-start="opacity-0 translate-y-3"
+                 x-transition:enter-end="opacity-100 translate-y-0"
+                 class="space-y-5">
+                <div class="text-sm text-slate-500" x-text="postgresAccounts.length + ' account(s)'"></div>
+                <div x-show="pgMsg" class="text-sm" :class="pgOk ? 'text-green-600' : 'text-red-600'" x-text="pgMsg"></div>
+                <div class="fancy-card p-4">
+                    <form @submit.prevent="createPostgresAccount()" class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                        <div class="form-group">
+                            <label class="form-label">Username</label>
+                            <input type="text" class="input-default font-mono" x-model="pgForm.username" placeholder="app_user" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Password</label>
+                            <input type="password" class="input-default font-mono" x-model="pgForm.password" placeholder="At least 6 characters" required>
+                        </div>
+                        <button type="submit" class="btn-primary px-6">Create Account</button>
+                    </form>
+                </div>
+                <div class="fancy-card">
+                    <div class="table-wrapper">
+                        <table>
+                            <thead><tr><th>Username</th><th></th></tr></thead>
+                            <tbody>
+                                <template x-for="u in postgresAccounts" :key="u.username">
+                                    <tr>
+                                        <td class="font-mono text-sm font-semibold text-slate-900" x-text="u.username"></td>
+                                        <td class="text-right">
+                                            <button @click="deletePostgresAccount(u.username)" class="text-red-600 text-sm">Delete</button>
+                                        </td>
+                                    </tr>
+                                </template>
+                                <tr x-show="postgresAccounts.length === 0">
+                                    <td colspan="2" class="text-center text-slate-400 py-6">No PostgreSQL accounts yet.</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="text-xs text-slate-400">
+                    Runs through <code class="font-mono">psql</code> as the <code class="font-mono">postgres</code>
+                    superuser; each account gets a database of the same name. Deleting an account removes that
+                    database too — databases the role owns under other names must be dropped first.
+                </div>
+            </div>
+
+            <!-- FTP Accounts -->
+            <div x-cloak x-show="currentPage === 'ftp'"
+                 x-transition:enter="transition ease-out duration-300"
+                 x-transition:enter-start="opacity-0 translate-y-3"
+                 x-transition:enter-end="opacity-100 translate-y-0"
+                 class="space-y-5">
+                <div class="text-sm text-slate-500" x-text="ftpAccounts.length + ' account(s)'"></div>
+                <div x-show="ftpMsg" class="text-sm" :class="ftpOk ? 'text-green-600' : 'text-red-600'" x-text="ftpMsg"></div>
+                <div class="fancy-card p-4">
+                    <form @submit.prevent="createFtpAccount()" class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                        <div class="form-group">
+                            <label class="form-label">Username</label>
+                            <input type="text" class="input-default font-mono" x-model="ftpForm.username" placeholder="ftp_user" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Password</label>
+                            <input type="password" class="input-default font-mono" x-model="ftpForm.password" placeholder="At least 6 characters" required>
+                        </div>
+                        <button type="submit" class="btn-primary px-6">Create Account</button>
+                    </form>
+                </div>
+                <div class="fancy-card">
+                    <div class="table-wrapper">
+                        <table>
+                            <thead><tr><th>Username</th><th>Created</th><th></th></tr></thead>
+                            <tbody>
+                                <template x-for="a in ftpAccounts" :key="a.username">
+                                    <tr>
+                                        <td class="font-mono text-sm font-semibold text-slate-900" x-text="a.username"></td>
+                                        <td class="text-xs text-slate-500" x-text="a.created_at || '—'"></td>
+                                        <td class="text-right">
+                                            <button @click="deleteFtpAccount(a.username)" class="text-red-600 text-sm">Delete</button>
+                                        </td>
+                                    </tr>
+                                </template>
+                                <tr x-show="ftpAccounts.length === 0">
+                                    <td colspan="3" class="text-center text-slate-400 py-6">No FTP accounts yet.</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="text-xs text-slate-400">
+                    Creates a local system account (Windows) that your FTP server can authenticate
+                    against. Only accounts created here are listed and deletable &mdash; existing
+                    system users are never touched.
+                </div>
+            </div>
+
             <!-- Settings -->
             <div x-cloak x-show="currentPage === 'settings'"
                  x-transition:enter="transition ease-out duration-300"
@@ -1570,7 +1770,7 @@ pub fn panel_html() -> String {
                  x-transition:enter-end="opacity-100 translate-y-0"
                  class="space-y-5">
                 <div class="flex flex-wrap justify-between items-center gap-3">
-                    <div class="text-sm text-slate-500" x-text="`${thirdpartyServices.length} third-party service(s)`"></div>
+                    <div class="text-sm text-slate-500" x-text="`${visibleThirdparty.length} third-party service(s)`"></div>
                     <button @click="openThirdpartyInstallModal()" class="btn-primary inline-flex items-center gap-2">
                         <i class="fa fa-plus"></i> Install Service
                     </button>
@@ -1591,7 +1791,7 @@ pub fn panel_html() -> String {
                                 </tr>
                             </thead>
                             <tbody>
-                                <template x-for="svc in thirdpartyServices" :key="svc.id">
+                                <template x-for="svc in visibleThirdparty" :key="svc.id">
                                     <tr>
                                         <td class="font-mono text-sm font-semibold text-slate-900" x-text="svc.name"></td>
                                         <td><span class="badge badge-primary font-mono" x-text="svc.type"></span></td>
@@ -1612,7 +1812,7 @@ pub fn panel_html() -> String {
                                         </td>
                                     </tr>
                                 </template>
-                                <tr x-show="thirdpartyServices.length === 0">
+                                <tr x-show="visibleThirdparty.length === 0">
                                     <td colspan="7" class="text-center py-14 text-slate-400">
                                         <i class="fa fa-server text-3xl mb-2 block opacity-40"></i>
                                         No third-party services yet. Click <strong>Install Service</strong> to add MySQL, phpMyAdmin, or other services.
@@ -1621,6 +1821,10 @@ pub fn panel_html() -> String {
                             </tbody>
                         </table>
                     </div>
+                </div>
+                <div class="text-xs text-slate-400">
+                    Rows whose component package is not installed on this machine are hidden until
+                    the package appears (install it from the <strong>Installer</strong> page).
                 </div>
             </div>
 
@@ -2057,6 +2261,7 @@ pub fn panel_html() -> String {
                 proxyEditingId: null,
                 proxyForm: { host: '', upstream: '', enabled: true },
                 proxyBusy: false,
+                pkgInstalled: {},
                 mysqlAccounts: [],
                 mysqlForm: { username: '', password: '', host: 'localhost' },
                 mysqlMsg: '',
@@ -2234,6 +2439,32 @@ pub fn panel_html() -> String {
                     } catch (e) { this.showAlert(e.message, 'error'); }
                 },
 
+                // Component availability (Installer catalog): drives which
+                // nav items and third-party rows are visible. Fail-open —
+                // a missing flag keeps the item shown, so a flaky API can
+                // never hide working pages.
+                async fetchPkgFlags() {
+                    try {
+                        const r = await this.api('/installer/services');
+                        this.applyPkgFlags(r.data || []);
+                    } catch (e) { console.warn('component flags unavailable:', e.message); }
+                },
+                applyPkgFlags(list) {
+                    const m = {};
+                    (list || []).forEach(s => { m[s.id] = s.installed; });
+                    this.pkgInstalled = m;
+                },
+                pkgOk(id) {
+                    return this.pkgInstalled[id] !== false;
+                },
+                get visibleThirdparty() {
+                    const key = { mysql: 'mysql', postgres: 'postgresql', postgresql: 'postgresql', ftp: 'ftp', ssh: 'ssh' };
+                    return this.thirdpartyServices.filter(s => {
+                        const k = key[s.type];
+                        return k ? this.pkgOk(k) : true;
+                    });
+                },
+
                 async doLogin() {
                     this.loginError = '';
                     try {
@@ -2278,7 +2509,8 @@ pub fn panel_html() -> String {
                             this.fetchSsl(),
                             this.fetchWorkers(),
                             this.fetchUsers(),
-                            this.checkDeps()
+                            this.checkDeps(),
+                            this.fetchPkgFlags()
                         ]);
                     } finally {
                         setTimeout(() => { this.isRefreshing = false; }, 350);
@@ -2361,76 +2593,81 @@ pub fn panel_html() -> String {
                 loadInstaller() {
                     this.installerBusy = true;
                     this.installerMsg = '';
-                    fetch('/api/installer/services')
-                        .then(r => r.json())
-                        .then(d => { this.installerServices = d.data || []; this.installerBusy = false; })
+                    this.api('/installer/services')
+                        .then(r => { this.installerServices = r.data || []; this.applyPkgFlags(r.data || []); this.installerBusy = false; })
                         .catch(e => { this.installerMsg = e.message; this.installerOk = false; this.installerBusy = false; });
                 },
 
                 installService(id) {
                     this.installerBusy = true;
                     this.installerMsg = '';
-                    fetch('/api/installer/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ service: id }) })
-                        .then(r => r.json())
-                        .then(d => { this.installerMsg = d.success ? 'Installed ' + id : (d.error || 'Failed'); this.installerOk = d.success; this.installerBusy = false; this.loadInstaller(); })
-                        .catch(e => { this.installerMsg = e.message; this.installerOk = false; this.installerBusy = false; });
+                    this.api('/installer/install', 'POST', { service: id })
+                        .then(() => { this.installerMsg = 'Installed ' + id; this.installerOk = true; })
+                        .catch(e => { this.installerMsg = e.message; this.installerOk = false; })
+                        .finally(() => { this.installerBusy = false; this.loadInstaller(); });
                 },
 
                 uninstallService(id) {
                     this.installerBusy = true;
                     this.installerMsg = '';
-                    fetch('/api/installer/uninstall', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ service: id }) })
-                        .then(r => r.json())
-                        .then(d => { this.installerMsg = d.success ? 'Uninstalled ' + id : (d.error || 'Failed'); this.installerOk = d.success; this.installerBusy = false; this.loadInstaller(); })
-                        .catch(e => { this.installerMsg = e.message; this.installerOk = false; this.installerBusy = false; });
+                    this.api('/installer/uninstall', 'POST', { service: id })
+                        .then(() => { this.installerMsg = 'Uninstalled ' + id; this.installerOk = true; })
+                        .catch(e => { this.installerMsg = e.message; this.installerOk = false; })
+                        .finally(() => { this.installerBusy = false; this.loadInstaller(); });
                 },
 
                 loadMysqlAccounts() {
-                    fetch('/api/mysql/accounts').then(r => r.json()).then(d => { this.mysqlAccounts = d.data || []; }).catch(e => console.warn(e));
+                    this.api('/mysql/accounts')
+                        .then(r => { this.mysqlAccounts = r.data || []; })
+                        .catch(e => { this.mysqlMsg = e.message; this.mysqlOk = false; });
                 },
 
                 createMysqlAccount() {
-                    fetch('/api/mysql/accounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.mysqlForm) })
-                        .then(r => r.json())
-                        .then(d => { this.mysqlMsg = d.success ? 'Created' : (d.error || 'Failed'); this.mysqlOk = d.success; this.loadMysqlAccounts(); });
+                    this.api('/mysql/accounts', 'POST', this.mysqlForm)
+                        .then(() => { this.mysqlMsg = 'Created'; this.mysqlOk = true; this.loadMysqlAccounts(); })
+                        .catch(e => { this.mysqlMsg = e.message; this.mysqlOk = false; });
                 },
 
                 deleteMysqlAccount(u) {
-                    fetch('/api/mysql/accounts/' + encodeURIComponent(u), { method: 'DELETE' })
-                        .then(r => r.json())
-                        .then(d => { this.mysqlMsg = d.success ? 'Deleted' : (d.error || 'Failed'); this.mysqlOk = d.success; this.loadMysqlAccounts(); });
+                    this.api('/mysql/accounts/' + encodeURIComponent(u), 'DELETE')
+                        .then(() => { this.mysqlMsg = 'Deleted'; this.mysqlOk = true; this.loadMysqlAccounts(); })
+                        .catch(e => { this.mysqlMsg = e.message; this.mysqlOk = false; });
                 },
 
                 loadPostgresAccounts() {
-                    fetch('/api/postgres/accounts').then(r => r.json()).then(d => { this.postgresAccounts = d.data || []; }).catch(e => console.warn(e));
+                    this.api('/postgres/accounts')
+                        .then(r => { this.postgresAccounts = r.data || []; })
+                        .catch(e => { this.pgMsg = e.message; this.pgOk = false; });
                 },
 
                 createPostgresAccount() {
-                    fetch('/api/postgres/accounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.pgForm) })
-                        .then(r => r.json())
-                        .then(d => { this.pgMsg = d.success ? 'Created' : (d.error || 'Failed'); this.pgOk = d.success; this.loadPostgresAccounts(); });
+                    this.api('/postgres/accounts', 'POST', this.pgForm)
+                        .then(() => { this.pgMsg = 'Created'; this.pgOk = true; this.loadPostgresAccounts(); })
+                        .catch(e => { this.pgMsg = e.message; this.pgOk = false; });
                 },
 
                 deletePostgresAccount(u) {
-                    fetch('/api/postgres/accounts/' + encodeURIComponent(u), { method: 'DELETE' })
-                        .then(r => r.json())
-                        .then(d => { this.pgMsg = d.success ? 'Deleted' : (d.error || 'Failed'); this.pgOk = d.success; this.loadPostgresAccounts(); });
+                    this.api('/postgres/accounts/' + encodeURIComponent(u), 'DELETE')
+                        .then(() => { this.pgMsg = 'Deleted'; this.pgOk = true; this.loadPostgresAccounts(); })
+                        .catch(e => { this.pgMsg = e.message; this.pgOk = false; });
                 },
 
                 loadFtpAccounts() {
-                    fetch('/api/ftp/accounts').then(r => r.json()).then(d => { this.ftpAccounts = d.data || []; }).catch(e => console.warn(e));
+                    this.api('/ftp/accounts')
+                        .then(r => { this.ftpAccounts = r.data || []; })
+                        .catch(e => { this.ftpMsg = e.message; this.ftpOk = false; });
                 },
 
                 createFtpAccount() {
-                    fetch('/api/ftp/accounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.ftpForm) })
-                        .then(r => r.json())
-                        .then(d => { this.ftpMsg = d.success ? 'Created' : (d.error || 'Failed'); this.ftpOk = d.success; this.loadFtpAccounts(); });
+                    this.api('/ftp/accounts', 'POST', this.ftpForm)
+                        .then(() => { this.ftpMsg = 'Created'; this.ftpOk = true; this.loadFtpAccounts(); })
+                        .catch(e => { this.ftpMsg = e.message; this.ftpOk = false; });
                 },
 
                 deleteFtpAccount(u) {
-                    fetch('/api/ftp/accounts/' + encodeURIComponent(u), { method: 'DELETE' })
-                        .then(r => r.json())
-                        .then(d => { this.ftpMsg = d.success ? 'Deleted' : (d.error || 'Failed'); this.ftpOk = d.success; this.loadFtpAccounts(); });
+                    this.api('/ftp/accounts/' + encodeURIComponent(u), 'DELETE')
+                        .then(() => { this.ftpMsg = 'Deleted'; this.ftpOk = true; this.loadFtpAccounts(); })
+                        .catch(e => { this.ftpMsg = e.message; this.ftpOk = false; });
                 },
 
                 openNewWebsiteModal() {
@@ -2985,5 +3222,32 @@ mod tests {
         assert!(html.contains("prefers-reduced-motion: reduce"));
         assert!(!html.contains(".__x"));
         assert!(!html.contains("min-h-screen: 100vh"));
+    }
+
+    #[test]
+    fn panel_html_has_accounts_installer_pages_and_component_hiding() {
+        let html = panel_html();
+        // Page markup exists for every nav entry (not just the button).
+        assert!(html.contains("currentPage === 'installer'"));
+        assert!(html.contains("currentPage === 'mysql'"));
+        assert!(html.contains("currentPage === 'postgres'"));
+        assert!(html.contains("currentPage === 'ftp'"));
+        // Calls to the accounts/installer endpoints must go through the
+        // api() helper (Bearer token): a raw fetch gets 401 behind the
+        // auth middleware.
+        assert!(!html.contains("fetch('/api/installer"));
+        assert!(!html.contains("fetch('/api/mysql"));
+        assert!(!html.contains("fetch('/api/postgres"));
+        assert!(!html.contains("fetch('/api/ftp"));
+        assert!(html.contains("'/installer/services'"));
+        assert!(html.contains("'/mysql/accounts'"));
+        assert!(html.contains("'/postgres/accounts'"));
+        assert!(html.contains("'/ftp/accounts'"));
+        // Nav items and third-party rows hide when the component package
+        // is not installed (fail-open: unknown flag stays visible).
+        assert!(html.contains("pkgOk('mysql')"));
+        assert!(html.contains("pkgOk('postgresql')"));
+        assert!(html.contains("pkgOk('ftp')"));
+        assert!(html.contains("visibleThirdparty"));
     }
 }

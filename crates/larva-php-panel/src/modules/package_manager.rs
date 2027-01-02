@@ -136,6 +136,7 @@ pub fn package_name_for(software: &str) -> Option<&'static str> {
         OsKind::Windows => match software {
             "mysql" => Some("mysql"),
             "mysql-server" => Some("mysql"),
+            "postgresql" => Some("postgresql"),
             "phpmyadmin" => Some("phpmyadmin"),
             "php" => Some("php"),
             "php-embed" => Some("php-embed"),
@@ -151,6 +152,7 @@ pub fn package_name_for(software: &str) -> Option<&'static str> {
         OsKind::Linux => match software {
             "mysql" => Some("mysql-server"),
             "mysql-server" => Some("mysql-server"),
+            "postgresql" => Some("postgresql"),
             "phpmyadmin" => Some("phpmyadmin"),
             "php" => Some("php"),
             "php-embed" => Some("php-embed"),
@@ -166,6 +168,7 @@ pub fn package_name_for(software: &str) -> Option<&'static str> {
         OsKind::Macos => match software {
             "mysql" => Some("mysql"),
             "mysql-server" => Some("mysql"),
+            "postgresql" => Some("postgresql"),
             "phpmyadmin" => Some("phpmyadmin"),
             "php" => Some("php"),
             "php-embed" => Some("php@8.3"),
@@ -187,6 +190,7 @@ pub fn software_display_name(software: &str) -> String {
     match software {
         "mysql" => "MySQL Server".to_string(),
         "mysql-server" => "MySQL Server".to_string(),
+        "postgresql" => "PostgreSQL".to_string(),
         "phpmyadmin" => "phpMyAdmin".to_string(),
         "php" => "PHP".to_string(),
         "php-embed" => "PHP Embed".to_string(),
@@ -206,15 +210,15 @@ pub fn list_available_packages() -> Vec<&'static str> {
     let os = detect_os();
     match os {
         OsKind::Windows => vec![
-            "mysql", "phpmyadmin", "php", "php-embed", "nginx", "redis",
+            "mysql", "postgresql", "phpmyadmin", "php", "php-embed", "nginx", "redis",
             "nodejs", "python", "git", "curl", "unzip",
         ],
         OsKind::Linux => vec![
-            "mysql", "mysql-server", "phpmyadmin", "php", "php-embed", "nginx",
+            "mysql", "mysql-server", "postgresql", "phpmyadmin", "php", "php-embed", "nginx",
             "redis", "nodejs", "python", "git", "curl", "unzip",
         ],
         OsKind::Macos => vec![
-            "mysql", "phpmyadmin", "php", "php-embed", "nginx", "redis",
+            "mysql", "postgresql", "phpmyadmin", "php", "php-embed", "nginx", "redis",
             "nodejs", "python", "git", "curl", "unzip",
         ],
         OsKind::Unknown => vec![],
@@ -352,6 +356,53 @@ pub fn install_package(software: &str) -> Result<(), String> {
             software,
             software_display_name(software)
         )),
+    }
+}
+
+/// Uninstall a software package using the detected package manager.
+/// Only packages installed *through* a package manager can be removed
+/// this way; direct-download installs must be removed from Windows
+/// Settings > Apps (reported with a clear error instead of failing
+/// halfway).
+pub fn uninstall_package(software: &str) -> Result<(), String> {
+    let pkg_name = package_name_for(software)
+        .ok_or_else(|| format!("No package mapping for '{}' on this OS", software))?;
+    let (program, args): (&str, Vec<&str>) = match detect_pkg_manager() {
+        PkgManager::Choco => ("choco", vec!["uninstall", pkg_name, "-y"]),
+        PkgManager::Winget => ("winget", vec!["uninstall", pkg_name, "--silent"]),
+        PkgManager::AptGet => ("apt-get", vec!["remove", "-y", pkg_name]),
+        PkgManager::Apt => ("apt", vec!["remove", "-y", pkg_name]),
+        PkgManager::Dnf => ("dnf", vec!["remove", "-y", pkg_name]),
+        PkgManager::Yum => ("yum", vec!["remove", "-y", pkg_name]),
+        PkgManager::Pacman => ("pacman", vec!["-R", "--noconfirm", pkg_name]),
+        PkgManager::Apk => ("apk", vec!["del", pkg_name]),
+        PkgManager::Brew => ("brew", vec!["uninstall", pkg_name]),
+        PkgManager::WindowsDirect => {
+            return Err(format!(
+                "'{}' was installed by direct download and cannot be removed automatically; uninstall it from Windows Settings > Apps.",
+                software
+            ));
+        }
+        PkgManager::None => {
+            return Err(format!(
+                "no package manager available to uninstall '{}'",
+                software
+            ));
+        }
+    };
+    let status = Command::new(program)
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("{} uninstall of '{}' failed: {}", program, software, e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} could not uninstall '{}' (package not installed, or the removal was refused)",
+            program, pkg_name
+        ))
     }
 }
 

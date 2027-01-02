@@ -81,6 +81,41 @@ pub struct UpdateProxyRoute {
     pub enabled: Option<bool>,
 }
 
+/// One database/FTP account as shown on the accounts pages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbAccount {
+    pub username: String,
+    /// MySQL only (`'%'`, `localhost`, ...); `None` for PostgreSQL/FTP.
+    pub host: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateMysqlAccount {
+    pub username: String,
+    pub password: String,
+    /// Account host scope; defaults to `localhost`.
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreatePgAccount {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateFtpAccount {
+    pub username: String,
+    pub password: String,
+}
+
+/// Body of `/api/installer/install` and `/api/installer/uninstall`.
+#[derive(Debug, Deserialize)]
+pub struct InstallerAction {
+    pub service: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SslCertificate {
     pub id: String,

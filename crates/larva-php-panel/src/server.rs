@@ -20,6 +20,7 @@ use crate::api::{
     Setting, UpdateSetting, VHostTemplate, CreateVHostTemplate, UpdateVHostTemplate,
     ThirdPartyService, CreateThirdPartyService, UpdateThirdPartyService, ThirdPartyAction,
     ProxyRoute, CreateProxyRoute, UpdateProxyRoute,
+    DbAccount, CreateMysqlAccount, CreatePgAccount, CreateFtpAccount, InstallerAction,
     ApiResponse, api_json, api_err, short_id, now_iso,
 };
 use crate::modules::thirdparty;
@@ -139,7 +140,17 @@ impl PanelState {
             .route("/api/deps", get(deps_report))
             .route("/api/deps/repair", post(deps_repair))
             .route("/api/proxy", get(list_proxy_routes).post(create_proxy_route))
-            .route("/api/proxy/{id}", put(update_proxy_route).delete(delete_proxy_route))            .route("/api/auth/login", post(login))
+            .route("/api/proxy/{id}", put(update_proxy_route).delete(delete_proxy_route))
+            .route("/api/installer/services", get(installer_services))
+            .route("/api/installer/install", post(installer_install))
+            .route("/api/installer/uninstall", post(installer_uninstall))
+            .route("/api/mysql/accounts", get(mysql_list_accounts).post(mysql_create_account))
+            .route("/api/mysql/accounts/{username}", delete(mysql_delete_account))
+            .route("/api/postgres/accounts", get(pg_list_accounts).post(pg_create_account))
+            .route("/api/postgres/accounts/{username}", delete(pg_delete_account))
+            .route("/api/ftp/accounts", get(ftp_list_accounts).post(ftp_create_account))
+            .route("/api/ftp/accounts/{username}", delete(ftp_delete_account))
+            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
             .fallback(spa_fallback)
@@ -1080,6 +1091,285 @@ async fn delete_proxy_route(
             api_json("deleted".to_string())
         }
         Err(e) => api_err(&format!("delete proxy route: {}", e)),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Installer page (OS package catalog)
+// ----------------------------------------------------------------------------
+
+/// The service catalog the Installer page renders. Each entry carries
+/// its live `installed` flag, which the SPA also uses to hide nav items
+/// and third-party rows for components that are not present.
+async fn installer_services() -> Json<ApiResponse<Vec<crate::installer::Service>>> {
+    api_json(crate::installer::services::catalog())
+}
+
+async fn installer_install(Json(payload): Json<InstallerAction>) -> Json<ApiResponse<String>> {
+    let svc = payload.service;
+    if !crate::installer::services::catalog().iter().any(|s| s.id == svc) {
+        return api_err(&format!("unknown service '{svc}'"));
+    }
+    if crate::modules::package_manager::package_name_for(&svc).is_none() {
+        return api_err(&format!(
+            "automatic install of '{svc}' is not available on this OS — install it manually; the panel will detect it once present"
+        ));
+    }
+    // Package installs run external tools for minutes: keep them off the
+    // async worker threads so the panel stays responsive.
+    let id = svc.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::modules::package_manager::install_package(&id)
+    })
+    .await
+    {
+        Ok(Ok(())) => api_json(format!("{svc} installed")),
+        Ok(Err(e)) => api_err(&e),
+        Err(e) => api_err(&format!("install task failed: {}", e)),
+    }
+}
+
+async fn installer_uninstall(Json(payload): Json<InstallerAction>) -> Json<ApiResponse<String>> {
+    let svc = payload.service;
+    if !crate::installer::services::catalog().iter().any(|s| s.id == svc) {
+        return api_err(&format!("unknown service '{svc}'"));
+    }
+    if crate::modules::package_manager::package_name_for(&svc).is_none() {
+        return api_err(&format!(
+            "automatic uninstall of '{svc}' is not available on this OS"
+        ));
+    }
+    let id = svc.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::modules::package_manager::uninstall_package(&id)
+    })
+    .await
+    {
+        Ok(Ok(())) => api_json(format!("{svc} uninstalled")),
+        Ok(Err(e)) => api_err(&e),
+        Err(e) => api_err(&format!("uninstall task failed: {}", e)),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Database & FTP accounts
+// ----------------------------------------------------------------------------
+
+/// Normalize/validate a MySQL host scope (`localhost`, `%`, hostname, IP).
+fn valid_host_scope(raw: Option<&str>) -> Result<String, String> {
+    let host = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("localhost");
+    if host.len() > 255
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '-'))
+    {
+        return Err("invalid host: use localhost, %, or a hostname/IP".to_string());
+    }
+    Ok(host.to_string())
+}
+
+async fn mysql_list_accounts() -> Json<ApiResponse<Vec<DbAccount>>> {
+    match crate::modules::thirdparty::list_mysql_users() {
+        Ok(users) => api_json(
+            users
+                .into_iter()
+                .map(|(username, host)| DbAccount {
+                    username,
+                    host: Some(host),
+                    created_at: None,
+                })
+                .collect(),
+        ),
+        Err(e) => api_err(&format!("list MySQL accounts: {}", e)),
+    }
+}
+
+async fn mysql_create_account(
+    Json(payload): Json<CreateMysqlAccount>,
+) -> Json<ApiResponse<DbAccount>> {
+    let username = match crate::modules::accounts::validate_username(&payload.username) {
+        Ok(u) => u,
+        Err(e) => return api_err(&e),
+    };
+    let password = match crate::modules::accounts::validate_password(&payload.password) {
+        Ok(p) => p,
+        Err(e) => return api_err(&e),
+    };
+    let host = match valid_host_scope(payload.host.as_deref()) {
+        Ok(h) => h,
+        Err(e) => return api_err(&e),
+    };
+    let result: Result<(), String> = (|| {
+        let exists = crate::modules::thirdparty::list_mysql_users()?
+            .iter()
+            .any(|(u, h)| *u == username && *h == host);
+        if exists {
+            return Err(format!("account '{}'@'{}' already exists", username, host));
+        }
+        // One database per account, fully privileged on it only.
+        crate::modules::thirdparty::create_mysql_database(&username)?;
+        crate::modules::thirdparty::create_mysql_user(&username, &host, &password, Some(&username))
+    })();
+    match result {
+        Ok(()) => api_json(DbAccount {
+            username,
+            host: Some(host),
+            created_at: None,
+        }),
+        Err(e) => api_err(&format!("create MySQL account: {}", e)),
+    }
+}
+
+async fn mysql_delete_account(Path(username): Path<String>) -> Json<ApiResponse<String>> {
+    let username = match crate::modules::accounts::validate_username(&username) {
+        Ok(u) => u,
+        Err(e) => return api_err(&e),
+    };
+    match crate::modules::thirdparty::drop_mysql_user(&username) {
+        Ok(()) => api_json("deleted".to_string()),
+        Err(e) => api_err(&format!("delete MySQL account: {}", e)),
+    }
+}
+
+async fn pg_list_accounts() -> Json<ApiResponse<Vec<DbAccount>>> {
+    match crate::modules::accounts::list_pg_users() {
+        Ok(users) => api_json(
+            users
+                .into_iter()
+                .map(|username| DbAccount {
+                    username,
+                    host: None,
+                    created_at: None,
+                })
+                .collect(),
+        ),
+        Err(e) => api_err(&format!("list PostgreSQL accounts: {}", e)),
+    }
+}
+
+async fn pg_create_account(Json(payload): Json<CreatePgAccount>) -> Json<ApiResponse<DbAccount>> {
+    let username = match crate::modules::accounts::validate_username(&payload.username) {
+        Ok(u) => u,
+        Err(e) => return api_err(&e),
+    };
+    if let Err(e) = crate::modules::accounts::validate_password(&payload.password) {
+        return api_err(&e);
+    }
+    match crate::modules::accounts::create_pg_user(&username, &payload.password) {
+        Ok(()) => api_json(DbAccount {
+            username,
+            host: None,
+            created_at: None,
+        }),
+        Err(e) => api_err(&format!("create PostgreSQL account: {}", e)),
+    }
+}
+
+async fn pg_delete_account(Path(username): Path<String>) -> Json<ApiResponse<String>> {
+    let username = match crate::modules::accounts::validate_username(&username) {
+        Ok(u) => u,
+        Err(e) => return api_err(&e),
+    };
+    match crate::modules::accounts::drop_pg_user(&username) {
+        Ok(()) => api_json("deleted".to_string()),
+        Err(e) => api_err(&format!("delete PostgreSQL account: {}", e)),
+    }
+}
+
+async fn ftp_list_accounts(State(state): State<PanelState>) -> Json<ApiResponse<Vec<DbAccount>>> {
+    let result: Result<Vec<DbAccount>, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT username, created_at FROM ftp_accounts ORDER BY username")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DbAccount {
+                username: r.get(0)?,
+                host: None,
+                created_at: Some(r.get(1)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    })();
+    match result {
+        Ok(accounts) => api_json(accounts),
+        Err(e) => api_err(&format!("list FTP accounts: {}", e)),
+    }
+}
+
+async fn ftp_create_account(
+    State(state): State<PanelState>,
+    Json(payload): Json<CreateFtpAccount>,
+) -> Json<ApiResponse<DbAccount>> {
+    let username = match crate::modules::accounts::validate_username(&payload.username) {
+        Ok(u) => u,
+        Err(e) => return api_err(&e),
+    };
+    let password = match crate::modules::accounts::validate_password(&payload.password) {
+        Ok(p) => p,
+        Err(e) => return api_err(&e),
+    };
+    // System account first: never track an account we failed to create.
+    if let Err(e) = crate::modules::accounts::create_ftp_user(&username, &password) {
+        return api_err(&format!("create FTP account: {}", e));
+    }
+    let now = now_iso();
+    let created = now.clone();
+    let tracked_name = username.clone();
+    let result: Result<(), rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        conn.execute(
+            "INSERT INTO ftp_accounts (username, created_at) VALUES (?1, ?2)
+             ON CONFLICT(username) DO UPDATE SET created_at = excluded.created_at",
+            rusqlite::params![tracked_name, created],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => api_json(DbAccount {
+            username,
+            host: None,
+            created_at: Some(now),
+        }),
+        Err(e) => api_err(&format!("track FTP account: {}", e)),
+    }
+}
+
+async fn ftp_delete_account(
+    State(state): State<PanelState>,
+    Path(username): Path<String>,
+) -> Json<ApiResponse<String>> {
+    let username = match crate::modules::accounts::validate_username(&username) {
+        Ok(u) => u,
+        Err(e) => return api_err(&e),
+    };
+    // Only accounts the panel provisioned may be deleted — never an
+    // arbitrary system user that happens to match the path.
+    let tracked: bool = {
+        let conn = state.db.inner.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM ftp_accounts WHERE username = ?1",
+            rusqlite::params![username],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false)
+    };
+    if !tracked {
+        return api_err("unknown FTP account (only panel-created accounts can be deleted)");
+    }
+    if let Err(e) = crate::modules::accounts::delete_ftp_user(&username) {
+        return api_err(&format!("delete FTP account: {}", e));
+    }
+    let result: Result<usize, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        conn.execute("DELETE FROM ftp_accounts WHERE username = ?1", rusqlite::params![username])
+    })();
+    match result {
+        Ok(_) => api_json("deleted".to_string()),
+        Err(e) => api_err(&format!("delete FTP account: {}", e)),
     }
 }
 

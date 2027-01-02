@@ -11,3 +11,4 @@ pub mod community;
 pub mod file_manager;
 pub mod package_manager;
 pub mod thirdparty;
+pub mod accounts;
