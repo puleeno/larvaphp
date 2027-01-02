@@ -115,24 +115,23 @@ default_index_done:
 SectionEnd
 
 ; ------------------------------------------------------------
-; PHP embed components - one per bundled version. A version whose
-; payload was not staged at build time is simply not offered.
+; PHP embed components - one per bundled version. The payload must
+; be staged before compiling (see installer/README.md); makensis
+; fails loudly if a bundle is missing, so a component can never ship
+; empty. NSIS has no compile-time file-exists directive to guard
+; this with.
 ; ------------------------------------------------------------
-!ifexist "php\8.3\php8.dll"
 Section "PHP 8.3 embed (NTS x64)" SecPhp83
     SetOutPath "$INSTDIR\php\8.3"
     File /r "php\8.3\*.*"
     !insertmacro ActivatePhpVersion 8.3
 SectionEnd
-!endif
 
-!ifexist "php\8.4\php8.dll"
 Section "PHP 8.4 embed (NTS x64)" SecPhp84
     SetOutPath "$INSTDIR\php\8.4"
     File /r "php\8.4\*.*"
     !insertmacro ActivatePhpVersion 8.4
 SectionEnd
-!endif
 
 Section "Windows Service: LarvaPHP Panel" SecService
     IfFileExists "$INSTDIR\larva-php-panel.exe" service_panel_ready
@@ -237,19 +236,15 @@ SectionEnd
 LangString DESC_SecCore ${LANG_ENGLISH} "LarvaPHP binaries, Microsoft Visual C++ runtime, default site and directories (required)"
 LangString DESC_SecService ${LANG_ENGLISH} "Install LarvaPHP Panel as a Windows service (auto-start, port 9000)"
 LangString DESC_SecMainService ${LANG_ENGLISH} "Install LarvaPHP main binary as a Windows service (auto-start)"
+LangString DESC_SecPhp83 ${LANG_ENGLISH} "PHP 8.3 embed runtime (NTS x64) in \$INSTDIR\php\8.3. Select only this to run PHP 8.3."
+LangString DESC_SecPhp84 ${LANG_ENGLISH} "PHP 8.4 embed runtime (NTS x64) in \$INSTDIR\php\8.4. With several PHP components selected, the last one in this list becomes active."
 LangString DESC_SecMySQL ${LANG_ENGLISH} "Install MySQL Server via package manager"
 LangString DESC_SecShortcuts ${LANG_ENGLISH} "Create Start Menu shortcuts"
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
 !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} $(DESC_SecCore)
-!ifexist "php\8.3\php8.dll"
-    LangString DESC_SecPhp83 ${LANG_ENGLISH} "PHP 8.3 embed runtime (NTS x64) in \$INSTDIR\php\8.3. Select only this to run PHP 8.3."
 !insertmacro MUI_DESCRIPTION_TEXT ${SecPhp83} $(DESC_SecPhp83)
-!endif
-!ifexist "php\8.4\php8.dll"
-    LangString DESC_SecPhp84 ${LANG_ENGLISH} "PHP 8.4 embed runtime (NTS x64) in \$INSTDIR\php\8.4. With several PHP components selected, the last one in this list becomes active."
 !insertmacro MUI_DESCRIPTION_TEXT ${SecPhp84} $(DESC_SecPhp84)
-!endif
 !insertmacro MUI_DESCRIPTION_TEXT ${SecService} $(DESC_SecService)
 !insertmacro MUI_DESCRIPTION_TEXT ${SecMainService} $(DESC_SecMainService)
 !insertmacro MUI_DESCRIPTION_TEXT ${SecMySQL} $(DESC_SecMySQL)

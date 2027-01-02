@@ -45,7 +45,8 @@ Also copy the freshly built binaries next to the script
 git for exactly that reason.
 
 A missing `php/<ver>/php8.dll` simply drops that component from the
-installer (build-time `!ifexist` guard); a missing redist is skipped with
+installer (makensis fails loudly if a bundle is missing, so a component can
+never ship empty); a missing redist is skipped with
 `File /nonfatal`.
 
 ## Build
