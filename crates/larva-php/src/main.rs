@@ -318,6 +318,23 @@ fn load_proxy_specs(cli: &[String], file: &std::path::Path) -> Vec<String> {
     specs
 }
 
+/// Where the embedded panel keeps its database: `<exe dir>/data/
+/// larva-panel.db`. This is the same file the standalone panel service
+/// receives in its launch arguments (`service_spec`), so a server with
+/// `--panel` and the panel service always share one database. Deriving
+/// it from the executable also matches the installer layout
+/// (`$INSTDIR\data\larva-panel.db`); a `PROGRAMFILES`-relative guess
+/// used to drop the install subdirectory and strand a second, empty
+/// database in `C:\Program Files\data\`.
+#[cfg(feature = "panel")]
+fn panel_db_path() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("data").join("larva-panel.db")))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "larva-panel.db".to_string())
+}
+
 fn main() -> ExitCode {
     // `service ...` subcommand: manage the Windows service this binary owns.
     // Intercepted before clap so the positional SCRIPT never swallows it.
@@ -590,7 +607,7 @@ fn main() -> ExitCode {
 
         // Create DB provider early so Lua modules can use larva.db.
         #[cfg(feature = "panel")]
-        let panel_db_path_early = format!("{}\\data\\larva-panel.db", std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".to_string()));
+        let panel_db_path_early = panel_db_path();
         #[cfg(feature = "panel")]
         let db_provider_early = larva_php::panel::PanelDbProvider::new(&panel_db_path_early).ok().map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn larva_php::panel::DbProvider>);
         #[cfg(feature = "lua")]
@@ -967,7 +984,7 @@ fn main() -> ExitCode {
                 let panel_port = args.panel.as_deref().unwrap_or("9000");
                 let port = panel_port.parse::<u16>().unwrap_or(9000);
                 let panel_addr = format!("0.0.0.0:{}", port);
-                let panel_db_path = format!("{}\\data\\larva-panel.db", std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".to_string()));
+                let panel_db_path = panel_db_path();
                 tracing::info!("Starting isolated web control panel on http://{}", panel_addr);
 
                 let reloader: std::sync::Arc<dyn larva_php::panel::VHostReloader> =
