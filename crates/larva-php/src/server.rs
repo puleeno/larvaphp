@@ -2162,6 +2162,9 @@ impl Server {
                                         )
                                     }
                                 }
+                                }
+                                .await;
+                                response.map(box_full_response)
                             }
                         }))
                         .await

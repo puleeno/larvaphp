@@ -130,6 +130,13 @@ struct Args {
     #[arg(long = "proxy", value_name = "DOMAIN=URL")]
     proxy: Vec<String>,
 
+    /// Reverse-proxy route file (default: <exe dir>/config/proxy-routes).
+    /// One `DOMAIN=URL` route per line; `#` starts a comment. The panel
+    /// writes this file when routes are edited from the GUI, and the
+    /// server re-reads it on change without a restart.
+    #[arg(long = "proxy-file", value_name = "PATH")]
+    proxy_file: Option<String>,
+
     /// Show version information
     #[arg(short = 'v', long = "version")]
     version: bool,
@@ -280,6 +287,35 @@ fn service_spec() -> larva_php_service::ServiceSpec {
             ]
         },
     }
+}
+
+/// Default reverse-proxy route file: `<exe dir>/config/proxy-routes`, the
+/// `config/` directory the install layout creates. The panel writes the same
+/// path from the GUI, so both binaries share it in any deployment where they
+/// sit side by side (installer, `install --dir`, or a dev target dir).
+#[cfg(feature = "proxy")]
+fn default_proxy_file() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("config").join("proxy-routes")))
+        .unwrap_or_else(|| std::path::PathBuf::from("config/proxy-routes"))
+}
+
+/// Merge CLI `--proxy` specs with the lines of a route file
+/// (`DOMAIN=URL` per line, `#` comments and blank lines ignored).
+#[cfg(feature = "proxy")]
+fn load_proxy_specs(cli: &[String], file: &std::path::Path) -> Vec<String> {
+    let mut specs = cli.to_vec();
+    if let Ok(content) = std::fs::read_to_string(file) {
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            specs.push(line.to_string());
+        }
+    }
+    specs
 }
 
 fn main() -> ExitCode {
@@ -510,32 +546,43 @@ fn main() -> ExitCode {
         }
 
         // Reverse-proxy routes (matched by Host). Proxied applications own
-        // their authentication; LarvaPHP only forwards requests.
+        // their authentication; LarvaPHP only forwards requests. Sources
+        // are merged: repeatable --proxy flags plus the route file (the
+        // panel writes <exe dir>/config/proxy-routes from the GUI).
         #[cfg(feature = "proxy")]
         let mut proxy_table = None;
         #[cfg(feature = "proxy")]
-        if !args.proxy.is_empty() {
-            let proxy_options = larva_php::proxy::ProxyOptions {
-                routes: args.proxy.clone(),
-            };
-            match larva_php::proxy::ProxyTable::from_options(&proxy_options) {
-                Ok(table) => {
-                    if !table.is_empty() {
-                        let table = std::sync::Arc::new(table);
-                        tracing::info!("reverse proxy: {:?}", table);
-                        server.set_proxy(table.clone());
-                        proxy_table = Some(table);
+        let proxy_file = args
+            .proxy_file
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(default_proxy_file);
+        #[cfg(feature = "proxy")]
+        let cli_proxy_specs = args.proxy.clone();
+        #[cfg(feature = "proxy")]
+        {
+            let specs = load_proxy_specs(&cli_proxy_specs, &proxy_file);
+            if !specs.is_empty() {
+                let proxy_options = larva_php::proxy::ProxyOptions { routes: specs };
+                match larva_php::proxy::ProxyTable::from_options(&proxy_options) {
+                    Ok(table) => {
+                        if !table.is_empty() {
+                            let table = std::sync::Arc::new(table);
+                            tracing::info!("reverse proxy: {:?}", table);
+                            server.set_proxy(table.clone());
+                            proxy_table = Some(table);
+                        }
                     }
-                }
-                Err(e) => {
-                    eprintln!("Proxy configuration error: {}", e);
-                    return ExitCode::from(1);
+                    Err(e) => {
+                        eprintln!("Proxy configuration error: {}", e);
+                        return ExitCode::from(1);
+                    }
                 }
             }
         }
         #[cfg(not(feature = "proxy"))]
-        if !args.proxy.is_empty() {
-            eprintln!("--proxy requires building with --features proxy");
+        if !args.proxy.is_empty() || args.proxy_file.is_some() {
+            eprintln!("--proxy/--proxy-file requires building with --features proxy");
             return ExitCode::from(1);
         }
 
@@ -903,6 +950,13 @@ fn main() -> ExitCode {
         }
         let router = std::sync::Arc::new(larva_php::server::VHostRouter::new(vhosts));
 
+        // The TCP path checks proxy routes on the router before virtual-host
+        // selection (the default vhost only carries them for HTTP/3).
+        #[cfg(feature = "proxy")]
+        if let Some(ref table) = proxy_table {
+            router.set_proxy(Some(table.clone()));
+        }
+
         // Start the web control panel if --panel is specified.
         // Runs in a COMPLETELY SEPARATE OS thread with its own Tokio runtime.
         // If the panel panics or crashes, it cannot affect the main PHP server.
@@ -985,6 +1039,49 @@ fn main() -> ExitCode {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let shutdown = ctx.shutdown_receiver();
         rt.block_on(async move {
+            // Watch the proxy route file so panel GUI edits (or hand edits)
+            // reach the live router within a couple of seconds without a
+            // service restart. CLI --proxy routes are re-merged on every
+            // reload so they always stay active.
+            #[cfg(feature = "proxy")]
+            {
+                let router = router.clone();
+                let path = proxy_file.clone();
+                let specs = cli_proxy_specs.clone();
+                tokio::spawn(async move {
+                    let mut last = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tick.tick().await;
+                        let cur = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                        if cur == last {
+                            continue;
+                        }
+                        last = cur;
+                        let all = load_proxy_specs(&specs, &path);
+                        if all.is_empty() {
+                            router.set_proxy(None);
+                            tracing::info!("reverse proxy: cleared (no routes)");
+                            continue;
+                        }
+                        let options = larva_php::proxy::ProxyOptions { routes: all };
+                        match larva_php::proxy::ProxyTable::from_options(&options) {
+                            Ok(table) if table.is_empty() => {
+                                router.set_proxy(None);
+                                tracing::info!("reverse proxy: cleared (no routes)");
+                            }
+                            Ok(table) => {
+                                tracing::info!("reverse proxy: applied {:?}", table);
+                                router.set_proxy(Some(std::sync::Arc::new(table)));
+                            }
+                            Err(e) => {
+                                tracing::warn!("proxy route file not applied: {}", e);
+                            }
+                        }
+                    }
+                });
+            }
             match larva_php::server::Server::serve_with_shutdown(
                 addr,
                 router,
