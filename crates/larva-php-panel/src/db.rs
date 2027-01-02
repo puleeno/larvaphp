@@ -438,6 +438,20 @@ impl PanelDb {
             "#,
         ).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 
+        conn.execute_batch(
+            // --- Reverse proxy routes (GUI-managed; mirrored to the        // route file the server watches: config/proxy-routes) ---
+            r#"
+            CREATE TABLE IF NOT EXISTS proxy_routes (
+                id         TEXT PRIMARY KEY,
+                host       TEXT NOT NULL UNIQUE,
+                upstream   TEXT NOT NULL,
+                enabled    INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        ).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
         // Seed built-in OpenLiteSpeed-style virtual host templates if table empty.
         let tpl_count: i64 = conn.query_row("SELECT COUNT(*) FROM vhost_templates", [], |row| row.get(0)).unwrap_or(0);
         if tpl_count == 0 {

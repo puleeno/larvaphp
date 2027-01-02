@@ -700,6 +700,9 @@ pub fn panel_html() -> String {
             <button @click="navigate('vhost-templates')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'vhost-templates' }">
                 <i class="fa fa-file-code"></i> <span>VHost Templates</span>
             </button>
+            <button @click="navigate('proxy')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'proxy' }">
+                <i class="fa fa-exchange-alt"></i> <span>Reverse Proxy</span>
+            </button>
             <div>
                 <button @click="usersOpen = !usersOpen" class="nav-btn w-full flex items-center justify-between">
                     <span><i class="fa fa-users"></i> Users</span>
@@ -1424,6 +1427,52 @@ pub fn panel_html() -> String {
                 </div>
             </div>
 
+            <!-- Reverse Proxy -->
+            <div x-cloak x-show="currentPage === 'proxy'"
+                 x-transition:enter="transition ease-out duration-300"
+                 x-transition:enter-start="opacity-0 translate-y-3"
+                 x-transition:enter-end="opacity-100 translate-y-0"
+                 class="space-y-5">
+                <div class="flex flex-wrap justify-between items-center gap-3">
+                    <div class="text-sm text-slate-500" x-text="proxyRoutes.length + ' route(s)'"></div>
+                    <button @click="openProxyModal()" class="btn-primary inline-flex items-center gap-2"><i class="fa fa-plus"></i> Add Route</button>
+                </div>
+                <div class="fancy-card">
+                    <div class="table-wrapper">
+                        <table>
+                            <thead><tr><th>Domain</th><th>Upstream</th><th>Status</th><th></th></tr></thead>
+                            <tbody>
+                                <template x-for="r in proxyRoutes" :key="r.id">
+                                    <tr>
+                                        <td class="font-mono" x-text="r.host"></td>
+                                        <td class="font-mono text-sm" x-text="r.upstream"></td>
+                                        <td>
+                                            <span :class="r.enabled ? 'text-green-600' : 'text-slate-400'"
+                                                  x-text="r.enabled ? 'Active' : 'Disabled'"></span>
+                                        </td>
+                                        <td class="whitespace-nowrap text-right">
+                                            <button @click="openProxyModal(r)" class="text-php-violet text-sm mr-3">Edit</button>
+                                            <button @click="deleteProxyRoute(r.id)" class="text-red-600 text-sm">Delete</button>
+                                        </td>
+                                    </tr>
+                                </template>
+                                <tr x-show="proxyRoutes.length === 0">
+                                    <td colspan="4" class="text-center text-slate-400 py-6">
+                                        No proxy routes yet. Forward a domain to an internal service
+                                        (e.g. agents.example.com &rarr; http://127.0.0.1:2095).
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="text-xs text-slate-400">
+                    Routes match the request <code class="font-mono">Host</code> header before virtual-host
+                    selection, so a proxied domain wins even when a website with the same domain exists.
+                    Changes reach the live server within a few seconds &mdash; no restart needed.
+                </div>
+            </div>
+
             <!-- Settings -->
             <div x-cloak x-show="currentPage === 'settings'"
                  x-transition:enter="transition ease-out duration-300"
@@ -1786,6 +1835,46 @@ pub fn panel_html() -> String {
         </div>
     </div>
 
+    <!-- Add/Edit Reverse Proxy Route Modal -->
+    <div x-cloak x-show="proxyModal"
+         x-transition:enter="transition ease-out duration-200"
+         x-transition:enter-start="opacity-0"
+         x-transition:enter-end="opacity-100"
+         class="modal-overlay"
+         @click="proxyModal = false">
+        <div class="modal"
+             x-show="proxyModal"
+             x-transition:enter="transition ease-out duration-250"
+             x-transition:enter-start="opacity-0 scale-95 translate-y-2"
+             x-transition:enter-end="opacity-100 scale-100 translate-y-0"
+             @click.stop>
+            <button type="button" class="modal-close-btn" @click="proxyModal = false">&times;</button>
+            <h3 class="text-xl font-bold text-slate-900 mb-5" x-text="proxyEditingId ? 'Edit Route' : 'Add Route'"></h3>
+            <form @submit.prevent="saveProxyRoute()">
+                <div class="form-group">
+                    <label class="form-label">Domain</label>
+                    <input type="text" class="input-default font-mono" x-model="proxyForm.host"
+                           placeholder="agents.example.com" required>
+                    <div class="text-xs text-slate-400 mt-1">Requests with this Host header are forwarded (port optional).</div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Upstream</label>
+                    <input type="text" class="input-default font-mono" x-model="proxyForm.upstream"
+                           placeholder="http://127.0.0.1:2095" required>
+                    <div class="text-xs text-slate-400 mt-1">Local HTTP(S) origin the requests are forwarded to.</div>
+                </div>
+                <label class="flex items-center gap-2 text-sm text-slate-600 mb-2">
+                    <input type="checkbox" x-model="proxyForm.enabled" class="rounded"> Enabled
+                </label>
+                <div class="flex justify-end gap-3 pt-3">
+                    <button type="button" @click="proxyModal = false" class="btn-default px-4">Cancel</button>
+                    <button type="submit" class="btn-primary px-6" :disabled="proxyBusy"
+                            x-text="proxyBusy ? 'Saving…' : (proxyEditingId ? 'Update Route' : 'Add Route')"></button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- Install Third-Party Service Modal -->
     <div x-cloak x-show="thirdpartyShowInstallModal"
          x-transition:enter="transition ease-out duration-200"
@@ -1872,6 +1961,7 @@ pub fn panel_html() -> String {
             permissions: { title: 'Permissions', subtitle: 'Manage user roles and access control' },
             listeners: { title: 'Listeners', subtitle: 'Manage server listeners (OpenLiteSpeed-style)' },
             'vhost-templates': { title: 'Virtual Host Templates', subtitle: 'Manage OpenLiteSpeed-style virtual host templates' },
+            proxy: { title: 'Reverse Proxy', subtitle: 'Forward a domain to an internal HTTP service (Caddy-style reverse_proxy)' },
             mysql: { title: 'MySQL Accounts', subtitle: 'Manage MySQL database users' },
             postgres: { title: 'PostgreSQL Accounts', subtitle: 'Manage PostgreSQL database users' },
             ftp: { title: 'FTP Accounts', subtitle: 'Manage FTP users' },
@@ -1962,6 +2052,11 @@ pub fn panel_html() -> String {
                 depsFixing: false,
                 depsMsg: '',
                 depsDismissed: false,
+                proxyRoutes: [],
+                proxyModal: false,
+                proxyEditingId: null,
+                proxyForm: { host: '', upstream: '', enabled: true },
+                proxyBusy: false,
                 mysqlAccounts: [],
                 mysqlForm: { username: '', password: '', host: 'localhost' },
                 mysqlMsg: '',
@@ -2047,6 +2142,7 @@ pub fn panel_html() -> String {
                     else if (page === 'permissions') this.fetchRoles();
                     else if (page === 'listeners') this.fetchListeners();
                     else if (page === 'vhost-templates') this.fetchVhostTemplates();
+                    else if (page === 'proxy') this.fetchProxyRoutes();
                     else if (page === 'thirdparty') this.fetchThirdpartyServices();
                 },
 
@@ -2096,6 +2192,46 @@ pub fn panel_html() -> String {
                         }
                     } catch (e) { this.showAlert('Repair failed: ' + e.message, 'error'); }
                     finally { this.depsFixing = false; }
+                },
+
+                // Reverse proxy routes (GUI): CRUD via /api/proxy; the panel
+                // mirrors changes to config/proxy-routes, which the running
+                // larva-php server watches and applies within ~2 seconds.
+                async fetchProxyRoutes() {
+                    try {
+                        const r = await this.api('/proxy');
+                        this.proxyRoutes = r.data || [];
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                },
+                openProxyModal(route = null) {
+                    this.proxyEditingId = route ? route.id : null;
+                    this.proxyForm = route
+                        ? { host: route.host, upstream: route.upstream, enabled: route.enabled }
+                        : { host: '', upstream: '', enabled: true };
+                    this.proxyModal = true;
+                },
+                async saveProxyRoute() {
+                    if (this.proxyBusy) return;
+                    this.proxyBusy = true;
+                    try {
+                        if (this.proxyEditingId) {
+                            await this.api('/proxy/' + this.proxyEditingId, 'PUT', this.proxyForm);
+                        } else {
+                            await this.api('/proxy', 'POST', this.proxyForm);
+                        }
+                        this.proxyModal = false;
+                        await this.fetchProxyRoutes();
+                        this.showAlert('Route saved — live within a few seconds', 'success');
+                    } catch (e) { this.showAlert(e.message, 'error'); }
+                    finally { this.proxyBusy = false; }
+                },
+                async deleteProxyRoute(id) {
+                    if (!confirm('Delete this proxy route?')) return;
+                    try {
+                        await this.api('/proxy/' + id, 'DELETE');
+                        await this.fetchProxyRoutes();
+                        this.showAlert('Route deleted', 'success');
+                    } catch (e) { this.showAlert(e.message, 'error'); }
                 },
 
                 async doLogin() {

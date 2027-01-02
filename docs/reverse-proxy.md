@@ -30,8 +30,36 @@ larva-php \
 | Flag | Meaning |
 |------|---------|
 | `--proxy DOMAIN=URL` | Proxy `DOMAIN` to `URL`. Repeat for several routes. |
+| `--proxy-file PATH` | Route file to merge with `--proxy` (default: `<exe dir>/config/proxy-routes`). |
 
 The feature is compiled with the `proxy` feature (enabled by default).
+
+## Route file and panel GUI
+
+Besides the command line, routes are read from a route file — one
+`DOMAIN=URL` per line, `#` starts a comment:
+
+```
+# <exe dir>/config/proxy-routes
+agents.example.com=http://127.0.0.1:2095
+app.example.com=http://127.0.0.1:3000
+```
+
+The web panel manages the same routes from its **Reverse Proxy** page
+(create / edit / delete / enable). Every change is mirrored to the route
+file, and the server watches the file, so edits reach the live router
+within a couple of seconds — no service restart. CLI `--proxy` routes are
+merged on every reload and always stay active.
+
+The panel owns the route file: hand-edited lines may be replaced on the
+next GUI change. Keep manual routes in `--proxy` (or the service launch
+arguments) if they must survive GUI edits.
+
+Matching happens **before** virtual-host selection on the HTTP/1.1 + HTTP/2
+path, so a proxied domain wins even when a website with the same domain
+exists in the panel (Caddy `reverse_proxy` semantics). ACME HTTP-01
+challenge paths are never proxied. The HTTP/3 path keeps using the
+`--proxy` routes only.
 
 ## Forwarding
 

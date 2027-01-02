@@ -55,6 +55,32 @@ pub struct UpdateWebsite {
     pub is_active: Option<bool>,
 }
 
+/// One reverse-proxy route: requests for `host` are forwarded to `upstream`
+/// (mirrored to the route file the server watches).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyRoute {
+    pub id: String,
+    pub host: String,
+    pub upstream: String,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProxyRoute {
+    pub host: String,
+    pub upstream: String,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProxyRoute {
+    pub host: Option<String>,
+    pub upstream: Option<String>,
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SslCertificate {
     pub id: String,

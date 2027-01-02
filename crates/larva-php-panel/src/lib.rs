@@ -6,6 +6,7 @@ pub mod db;
 pub mod html;
 pub mod installer;
 pub mod modules;
+pub mod proxy;
 pub mod server;
 
 use std::sync::Arc;

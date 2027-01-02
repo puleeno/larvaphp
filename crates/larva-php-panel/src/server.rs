@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use axum::{
     Router,
-    routing::{get, post, delete},
+    routing::{get, post, put, delete},
     extract::{State, Query, Path},
     response::{Html, Json, IntoResponse},
     http::{Method, header, StatusCode, Request},
@@ -19,6 +19,7 @@ use crate::api::{
     WorkerStatus, DashboardStats, User, CreateUser, LoginRequest, LoginResponse,
     Setting, UpdateSetting, VHostTemplate, CreateVHostTemplate, UpdateVHostTemplate,
     ThirdPartyService, CreateThirdPartyService, UpdateThirdPartyService, ThirdPartyAction,
+    ProxyRoute, CreateProxyRoute, UpdateProxyRoute,
     ApiResponse, api_json, api_err, short_id, now_iso,
 };
 use crate::modules::thirdparty;
@@ -136,7 +137,9 @@ impl PanelState {
             .route("/api/components/{key}", post(install_component_route))
             .route("/api/server/reload", post(reload_server))
             .route("/api/deps", get(deps_report))
-            .route("/api/deps/repair", post(deps_repair))            .route("/api/auth/login", post(login))
+            .route("/api/deps/repair", post(deps_repair))
+            .route("/api/proxy", get(list_proxy_routes).post(create_proxy_route))
+            .route("/api/proxy/{id}", put(update_proxy_route).delete(delete_proxy_route))            .route("/api/auth/login", post(login))
             .route("/api/auth/me", get(me))
             .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
             .fallback(spa_fallback)
@@ -876,6 +879,208 @@ async fn deps_report() -> Json<ApiResponse<crate::installer::deps::DepsReport>> 
 async fn deps_repair() -> Json<ApiResponse<Vec<crate::installer::deps::RepairOutcome>>> {
     let report = crate::installer::deps::check();
     api_json(crate::installer::deps::repair(&report, false))
+}
+
+// ----------------------------------------------------------------------------
+// Reverse proxy routes (GUI)
+// ----------------------------------------------------------------------------
+
+/// Mirror the enabled routes into the shared route file the `larva-php`
+/// server watches (`config/proxy-routes`), so GUI edits reach the live
+/// router within a couple of seconds without a service restart.
+fn sync_proxy_routes(state: &PanelState) -> Result<(), String> {
+    let routes = {
+        let conn = state.db.inner.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT host, upstream FROM proxy_routes WHERE enabled = 1 ORDER BY created_at")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out
+    };
+    crate::proxy::write_routes_file(&routes)
+}
+
+async fn list_proxy_routes(
+    State(state): State<PanelState>,
+) -> Json<ApiResponse<Vec<ProxyRoute>>> {
+    let result: Result<_, rusqlite::Error> = (move || {
+        let conn = state.db.inner.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, host, upstream, enabled, created_at, updated_at FROM proxy_routes ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProxyRoute {
+                id: r.get(0)?,
+                host: r.get(1)?,
+                upstream: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    })();
+    match result {
+        Ok(routes) => api_json(routes),
+        Err(e) => api_err(&format!("list proxy routes: {}", e)),
+    }
+}
+
+async fn create_proxy_route(
+    State(state): State<PanelState>,
+    Json(payload): Json<CreateProxyRoute>,
+) -> Json<ApiResponse<ProxyRoute>> {
+    let host = match crate::proxy::normalize_host(&payload.host) {
+        Some(h) => h,
+        None => {
+            return api_err("invalid host: expected a domain like agents.example.com");
+        }
+    };
+    let upstream = match crate::proxy::normalize_upstream(&payload.upstream) {
+        Ok(u) => u,
+        Err(e) => return api_err(&e),
+    };
+    let id = short_id();
+    let now = now_iso();
+    let enabled = payload.enabled.unwrap_or(true);
+    let db = state.db.clone();
+    let result: Result<ProxyRoute, String> = (move || {
+        let conn = db.inner.lock().unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proxy_routes WHERE host = ?1",
+                rusqlite::params![host],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?
+            > 0;
+        if exists {
+            return Err(format!("a route for '{host}' already exists"));
+        }
+        conn.execute(
+            "INSERT INTO proxy_routes (id, host, upstream, enabled, created_at, updated_at)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, host, upstream, enabled as i64, now, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(ProxyRoute {
+            id,
+            host,
+            upstream,
+            enabled,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    })();
+    match result {
+        Ok(route) => {
+            if let Err(e) = sync_proxy_routes(&state) {
+                tracing::warn!("proxy route saved but route file not updated: {}", e);
+            }
+            api_json(route)
+        }
+        Err(e) => api_err(&format!("create proxy route: {}", e)),
+    }
+}
+
+async fn update_proxy_route(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateProxyRoute>,
+) -> Json<ApiResponse<ProxyRoute>> {
+    let new_host = match payload.host {
+        Some(raw) => match crate::proxy::normalize_host(&raw) {
+            Some(h) => Some(h),
+            None => {
+                return api_err("invalid host: expected a domain like agents.example.com");
+            }
+        },
+        None => None,
+    };
+    let new_upstream = match payload.upstream {
+        Some(raw) => match crate::proxy::normalize_upstream(&raw) {
+            Ok(u) => Some(u),
+            Err(e) => return api_err(&e),
+        },
+        None => None,
+    };
+    let now = now_iso();
+    let db = state.db.clone();
+    let result: Result<ProxyRoute, String> = (move || {
+        let conn = db.inner.lock().unwrap();
+        let current: ProxyRoute = conn
+            .query_row(
+                "SELECT id, host, upstream, enabled, created_at, updated_at FROM proxy_routes WHERE id = ?1",
+                rusqlite::params![id],
+                |r| {
+                    Ok(ProxyRoute {
+                        id: r.get(0)?,
+                        host: r.get(1)?,
+                        upstream: r.get(2)?,
+                        enabled: r.get::<_, i64>(3)? != 0,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("proxy route not found: {}", e))?;
+        let host = new_host.unwrap_or(current.host);
+        let upstream = new_upstream.unwrap_or(current.upstream);
+        let enabled = payload.enabled.unwrap_or(current.enabled);
+        conn.execute(
+            "UPDATE proxy_routes SET host = ?2, upstream = ?3, enabled = ?4, updated_at = ?5 WHERE id = ?1",
+            rusqlite::params![id, host, upstream, enabled as i64, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(ProxyRoute {
+            id: current.id,
+            host,
+            upstream,
+            enabled,
+            created_at: current.created_at,
+            updated_at: now,
+        })
+    })();
+    match result {
+        Ok(route) => {
+            if let Err(e) = sync_proxy_routes(&state) {
+                tracing::warn!("proxy route saved but route file not updated: {}", e);
+            }
+            api_json(route)
+        }
+        Err(e) => api_err(&format!("update proxy route: {}", e)),
+    }
+}
+
+async fn delete_proxy_route(
+    State(state): State<PanelState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<String>> {
+    let db = state.db.clone();
+    let result: Result<usize, rusqlite::Error> = (move || {
+        let conn = db.inner.lock().unwrap();
+        conn.execute("DELETE FROM proxy_routes WHERE id = ?1", rusqlite::params![id])
+    })();
+    match result {
+        Ok(0) => api_err("proxy route not found"),
+        Ok(_) => {
+            if let Err(e) = sync_proxy_routes(&state) {
+                tracing::warn!("proxy route deleted but route file not updated: {}", e);
+            }
+            api_json("deleted".to_string())
+        }
+        Err(e) => api_err(&format!("delete proxy route: {}", e)),
+    }
 }
 
 // ============================================================================
