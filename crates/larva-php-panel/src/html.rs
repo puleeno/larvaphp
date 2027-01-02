@@ -2287,11 +2287,10 @@ pub fn panel_html() -> String {
 
                 async forceReloadServer() {
                     try {
-                        const r = await fetch('/api/server/reload', { method: 'POST' });
-                        const d = await r.json();
-                        alert(d.success ? 'Server reloaded' : (d.error || 'Failed'));
+                        await this.api('/server/reload', 'POST');
+                        this.showAlert('Server reloaded', 'success');
                         await this.refreshAll();
-                    } catch (e) { alert('Error: ' + e.message); }
+                    } catch (e) { this.showAlert('Reload failed: ' + e.message, 'error'); }
                 },
 
                 async fetchStats() {
