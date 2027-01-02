@@ -419,22 +419,11 @@ impl PanelDb {
         }
 
         conn.execute_batch(
-            // --- Third-Party Services (MySQL, phpMyAdmin, ...) ---
+            // --- The Third-Party Services feature was retired (its page,
+            // API and table are gone; the Installer + MySQL/PostgreSQL/FTP
+            // accounts pages replaced it). Drop leftovers from old DBs. ---
             r#"
-            CREATE TABLE IF NOT EXISTS thirdparty_services (
-                id           TEXT PRIMARY KEY,
-                name         TEXT NOT NULL,
-                type         TEXT NOT NULL,
-                version      TEXT,
-                install_path TEXT,
-                config_path  TEXT,
-                port         INTEGER,
-                status       TEXT NOT NULL DEFAULT 'not_installed',
-                is_managed   INTEGER NOT NULL DEFAULT 1,
-                config_content TEXT,
-                created_at   TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
-            );
+            DROP TABLE IF EXISTS thirdparty_services;
             "#,
         ).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 

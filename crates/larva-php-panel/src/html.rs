@@ -726,9 +726,6 @@ pub fn panel_html() -> String {
                     <button @click="navigate('installer')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'installer' }">
                         <i class="fa fa-puzzle-piece"></i> <span>Installer</span>
                     </button>
-                    <button @click="navigate('thirdparty')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'thirdparty' }">
-                        <i class="fa fa-download"></i> <span>Thirdparty Services</span>
-                    </button>
                     <button @click="navigate('listeners')" class="nav-btn" :class="{ 'nav-item-active': currentPage === 'listeners' }">
                         <i class="fa fa-plug"></i> <span>Listeners</span>
                     </button>
@@ -1763,70 +1760,9 @@ pub fn panel_html() -> String {
                 </div>
             </div>
 
-            <!-- Third-Party Services -->
-            <div x-cloak x-show="currentPage === 'thirdparty'"
-                 x-transition:enter="transition ease-out duration-300"
-                 x-transition:enter-start="opacity-0 translate-y-3"
-                 x-transition:enter-end="opacity-100 translate-y-0"
-                 class="space-y-5">
-                <div class="flex flex-wrap justify-between items-center gap-3">
-                    <div class="text-sm text-slate-500" x-text="`${visibleThirdparty.length} third-party service(s)`"></div>
-                    <button @click="openThirdpartyInstallModal()" class="btn-primary inline-flex items-center gap-2">
-                        <i class="fa fa-plus"></i> Install Service
-                    </button>
-                </div>
-
-                <div class="fancy-card">
-                    <div class="table-wrapper">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Name</th>
-                                    <th>Type</th>
-                                    <th>Version</th>
-                                    <th>Port</th>
-                                    <th>Status</th>
-                                    <th>Install Path</th>
-                                    <th>Actions</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <template x-for="svc in visibleThirdparty" :key="svc.id">
-                                    <tr>
-                                        <td class="font-mono text-sm font-semibold text-slate-900" x-text="svc.name"></td>
-                                        <td><span class="badge badge-primary font-mono" x-text="svc.type"></span></td>
-                                        <td class="text-xs text-slate-500" x-text="svc.version || '—'"></td>
-                                        <td class="font-mono text-xs" x-text="svc.port || '—'"></td>
-                                        <td>
-                                            <span class="badge" :class="svc.status === 'running' ? 'badge-success' : 'badge-default'" x-text="svc.status"></span>
-                                        </td>
-                                        <td class="text-xs text-slate-500 truncate" x-text="svc.install_path || '—'"></td>
-                                        <td>
-                                            <div class="flex gap-1">
-                                                <button @click="thirdpartyAction(svc.id, 'start')" :disabled="svc.status === 'running'" class="btn-text text-sm" title="Start"><i class="fa fa-play"></i></button>
-                                                <button @click="thirdpartyAction(svc.id, 'stop')" :disabled="svc.status !== 'running'" class="btn-text text-sm" title="Stop"><i class="fa fa-stop"></i></button>
-                                                <button @click="thirdpartyAction(svc.id, 'restart')" class="btn-text text-sm" title="Restart"><i class="fa fa-redo"></i></button>
-                                                <button @click="openThirdpartyConfigModal(svc)" class="btn-text text-sm" title="Config"><i class="fa fa-cog"></i></button>
-                                                <button @click="deleteThirdparty(svc.id)" class="btn-text btn-danger-text text-sm" title="Delete"><i class="fa fa-trash"></i></button>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                </template>
-                                <tr x-show="visibleThirdparty.length === 0">
-                                    <td colspan="7" class="text-center py-14 text-slate-400">
-                                        <i class="fa fa-server text-3xl mb-2 block opacity-40"></i>
-                                        No third-party services yet. Click <strong>Install Service</strong> to add MySQL, phpMyAdmin, or other services.
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-                <div class="text-xs text-slate-400">
-                    Rows whose component package is not installed on this machine are hidden until
-                    the package appears (install it from the <strong>Installer</strong> page).
-                </div>
-            </div>
+            <!-- Third-Party Services page removed: the Installer page
+                 (packages) plus the MySQL / PostgreSQL / FTP accounts
+                 pages cover everything it did. -->
 
         </div>
     </main>
@@ -2079,78 +2015,8 @@ pub fn panel_html() -> String {
         </div>
     </div>
 
-    <!-- Install Third-Party Service Modal -->
-    <div x-cloak x-show="thirdpartyShowInstallModal"
-         x-transition:enter="transition ease-out duration-200"
-         x-transition:enter-start="opacity-0"
-         x-transition:enter-end="opacity-100"
-         class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
-         @click="closeThirdpartyInstallModal()">
-        <div class="bg-white rounded-xl shadow-2xl w-full max-w-md mx-4 border border-slate-100" @click.stop>
-            <div class="p-6 border-b border-slate-100">
-                <h3 class="text-lg font-semibold text-slate-900 flex items-center gap-2">
-                    <i class="fa fa-plus text-php-violet"></i> Install Third-Party Service
-                </h3>
-            </div>
-            <div class="p-6">
-                <form @submit.prevent="installThirdpartyService()">
-                    <div class="mb-4">
-                        <label class="form-label">Service Name</label>
-                        <input type="text" class="input-default" x-model="thirdpartyForm.name" placeholder="e.g. MySQL 8.4" required>
-                    </div>
-                    <div class="mb-4">
-                        <label class="form-label">Service Type</label>
-                        <select class="select-default" x-model="thirdpartyForm.type">
-                            <option value="mysql">MySQL</option>
-                            <option value="phpmyadmin">phpMyAdmin</option>
-                        </select>
-                    </div>
-                    <div class="mb-4">
-                        <label class="form-label">Version (optional)</label>
-                        <input type="text" class="input-default" x-model="thirdpartyForm.version" placeholder="e.g. 8.0">
-                    </div>
-                    <div class="mb-4">
-                        <label class="form-label">Install Path (optional)</label>
-                        <input type="text" class="input-default" x-model="thirdpartyForm.install_path" placeholder="e.g. C:\laragon\bin\mysql">
-                    </div>
-                    <div class="mb-4">
-                        <label class="form-label">Port</label>
-                        <input type="number" class="input-default" x-model="thirdpartyForm.port" value="3306" min="1" max="65535">
-                    </div>
-                    <div class="flex justify-end gap-3 pt-4">
-                        <button type="button" @click="closeThirdpartyInstallModal()" class="btn-default px-4">Cancel</button>
-                        <button type="submit" class="btn-primary px-6" :disabled="thirdpartyBusy" x-text="thirdpartyBusy ? 'Installing...' : 'Install Service'"></button>
-                    </div>
-                </form>
-            </div>
-        </div>
-    </div>
-
-    <!-- Third-Party Config Modal -->
-    <div x-cloak x-show="thirdpartyShowConfigModal"
-         x-transition:enter="transition ease-out duration-200"
-         x-transition:enter-start="opacity-0"
-         x-transition:enter-end="opacity-100"
-         class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
-         @click="closeThirdpartyConfigModal()">
-        <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl mx-4 border border-slate-100" @click.stop>
-            <div class="p-6 border-b border-slate-100">
-                <h3 class="text-lg font-semibold text-slate-900 flex items-center gap-2">
-                    <i class="fa fa-cog text-php-violet"></i> Config: <span class="font-mono text-sm" x-text="thirdpartyConfigType"></span>
-                </h3>
-            </div>
-            <div class="p-6">
-                <div class="mb-4">
-                    <label class="form-label">Config Content</label>
-                    <textarea class="input-default font-mono text-sm h-64" x-model="thirdpartyConfigContent" placeholder="Paste config content..."></textarea>
-                </div>
-                <div class="flex justify-end gap-3 pt-4">
-                    <button type="button" @click="closeThirdpartyConfigModal()" class="btn-default px-4">Cancel</button>
-                    <button type="button" @click="saveThirdpartyConfig()" class="btn-primary px-6">Save Config</button>
-                </div>
-            </div>
-        </div>
-    </div>
+    <!-- Install / Config modals for third-party services removed with
+         the Third-Party Services page. -->
 
     <script>
         const PAGE_META = {
@@ -2161,7 +2027,6 @@ pub fn panel_html() -> String {
     shorten: { title: 'Shorten Links', subtitle: 'Manage shortened URLs' },
             files: { title: 'File Manager', subtitle: 'Browse and inspect files on the server' },
             installer: { title: 'Installer', subtitle: 'Install third-party services and tools via OS package manager' },
-            thirdparty: { title: 'Third-Party Services', subtitle: 'Manage MySQL, phpMyAdmin and other external services' },
             permissions: { title: 'Permissions', subtitle: 'Manage user roles and access control' },
             listeners: { title: 'Listeners', subtitle: 'Manage server listeners (OpenLiteSpeed-style)' },
             'vhost-templates': { title: 'Virtual Host Templates', subtitle: 'Manage OpenLiteSpeed-style virtual host templates' },
@@ -2288,14 +2153,6 @@ pub fn panel_html() -> String {
                     max_body_size: '10 MB'
                 },
                 vhostTemplates: [],
-                thirdpartyServices: [],
-                thirdpartyForm: { name: '', type: 'mysql', version: '', install_path: '', port: 3306 },
-                thirdpartyEditingId: null,
-                thirdpartyShowInstallModal: false,
-                thirdpartyShowConfigModal: false,
-                thirdpartyConfigType: '',
-                thirdpartyConfigContent: '',
-                thirdpartyBusy: false,
                 showAddTemplateModal: false,
                 editingTemplateId: null,
                 newTemplate: {
@@ -2348,7 +2205,6 @@ pub fn panel_html() -> String {
                     else if (page === 'listeners') this.fetchListeners();
                     else if (page === 'vhost-templates') this.fetchVhostTemplates();
                     else if (page === 'proxy') this.fetchProxyRoutes();
-                    else if (page === 'thirdparty') this.fetchThirdpartyServices();
                 },
 
                 async api(path, method = 'GET', body = null) {
@@ -2456,13 +2312,6 @@ pub fn panel_html() -> String {
                 },
                 pkgOk(id) {
                     return this.pkgInstalled[id] !== false;
-                },
-                get visibleThirdparty() {
-                    const key = { mysql: 'mysql', postgres: 'postgresql', postgresql: 'postgresql', ftp: 'ftp', ssh: 'ssh' };
-                    return this.thirdpartyServices.filter(s => {
-                        const k = key[s.type];
-                        return k ? this.pkgOk(k) : true;
-                    });
                 },
 
                 async doLogin() {
@@ -3059,88 +2908,6 @@ pub fn panel_html() -> String {
                     } catch (e) { this.showAlert(e.message, 'error'); }
                 },
 
-                async fetchThirdpartyServices() {
-                    try {
-                        const res = await this.api('/thirdparty');
-                        this.thirdpartyServices = res.data || [];
-                    } catch (e) { this.showAlert(e.message, 'error'); }
-                },
-
-                async installThirdpartyService() {
-                    if (!this.thirdpartyForm.name || !this.thirdpartyForm.type) {
-                        this.showAlert('Name and type are required', 'error');
-                        return;
-                    }
-                    this.thirdpartyBusy = true;
-                    try {
-                        await this.api('/thirdparty', 'POST', {
-                            name: this.thirdpartyForm.name,
-                            type: this.thirdpartyForm.type,
-                            version: this.thirdpartyForm.version || null,
-                            install_path: this.thirdpartyForm.install_path || null,
-                            port: this.thirdpartyForm.port || 3306
-                        });
-                        this.showAlert('Service installed', 'success');
-                        this.closeThirdpartyInstallModal();
-                        await this.fetchThirdpartyServices();
-                    } catch (e) { this.showAlert(e.message, 'error'); }
-                    finally { this.thirdpartyBusy = false; }
-                },
-
-                async thirdpartyAction(id, action) {
-                    this.thirdpartyBusy = true;
-                    try {
-                        await this.api('/thirdparty/' + id + '/action', 'POST', { action });
-                        this.showAlert('Action ' + action + ' executed', 'success');
-                        await this.fetchThirdpartyServices();
-                    } catch (e) { this.showAlert(e.message, 'error'); }
-                    finally { this.thirdpartyBusy = false; }
-                },
-
-                async deleteThirdparty(id) {
-                    if (!confirm('Delete this service?')) return;
-                    try {
-                        await this.api('/thirdparty/' + id, 'DELETE');
-                        this.showAlert('Service deleted', 'success');
-                        await this.fetchThirdpartyServices();
-                    } catch (e) { this.showAlert(e.message, 'error'); }
-                },
-
-                openThirdpartyInstallModal() {
-                    this.thirdpartyForm = { name: '', type: 'mysql', version: '', install_path: '', port: 3306 };
-                    this.thirdpartyEditingId = null;
-                    this.thirdpartyShowInstallModal = true;
-                },
-
-                closeThirdpartyInstallModal() {
-                    this.thirdpartyShowInstallModal = false;
-                    this.thirdpartyForm = { name: '', type: 'mysql', version: '', install_path: '', port: 3306 };
-                },
-
-                openThirdpartyConfigModal(svc) {
-                    this.thirdpartyConfigType = svc.type;
-                    this.thirdpartyConfigContent = svc.config_content || '';
-                    this.thirdpartyShowConfigModal = true;
-                },
-
-                closeThirdpartyConfigModal() {
-                    this.thirdpartyShowConfigModal = false;
-                    this.thirdpartyConfigType = '';
-                    this.thirdpartyConfigContent = '';
-                },
-
-                async saveThirdpartyConfig() {
-                    try {
-                        await this.api('/thirdparty/' + this.thirdpartyEditingId + '/config', 'PUT', {
-                            type: this.thirdpartyConfigType,
-                            config_content: this.thirdpartyConfigContent
-                        });
-                        this.showAlert('Config saved', 'success');
-                        this.closeThirdpartyConfigModal();
-                        await this.fetchThirdpartyServices();
-                    } catch (e) { this.showAlert(e.message, 'error'); }
-                },
-
                 openAddTemplateModal() {
                     this.editingTemplateId = null;
                     this.templateForm = { name: '', format: 'openlitespeed', content: '', description: '' };
@@ -3248,6 +3015,10 @@ mod tests {
         assert!(html.contains("pkgOk('mysql')"));
         assert!(html.contains("pkgOk('postgresql')"));
         assert!(html.contains("pkgOk('ftp')"));
-        assert!(html.contains("visibleThirdparty"));
+        // The Third-Party Services page (nav, markup, API calls) is gone:
+        // the Installer + accounts pages replace it.
+        assert!(!html.contains("currentPage === 'thirdparty'"));
+        assert!(!html.contains("navigate('thirdparty')"));
+        assert!(!html.contains("/api/thirdparty"));
     }
 }
